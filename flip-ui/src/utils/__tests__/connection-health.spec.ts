@@ -13,11 +13,17 @@
 
 import { describe, expect, it } from "vitest";
 
+import type { IFLStatus } from "@/services/fl-service";
 import { IServiceHealth, ITrustResponse } from "@/services/trust-service";
 import { deriveServices,
+    deriveTrust,
     deriveTrustState,
     failingFromServices,
+    flClientLabel,
+    flClientRows,
     heartbeatText,
+    jobLines,
+    jobModeLabel,
     SERVICE_REGISTRY,
     SERVICES_STALE_S,
     trustApiStatus } from "@/utils/connection-health";
@@ -187,7 +193,7 @@ describe("deriveServices", () => {
         const derived = deriveServices(t, NOW);
 
         expect(derived).toHaveLength(SERVICE_REGISTRY.length);
-        expect(derived.some(s => s.key === "mystery-svc")).toBe(false);
+        expect(derived.some(s => (s.key as string) === "mystery-svc")).toBe(false);
     });
 
     it("treats a snapshot without a timestamp as no data", () => {
@@ -250,20 +256,12 @@ describe("deriveTrustState", () => {
         expect(deriveTrustState(t, NOW)).toBe("offline");
     });
 
-    it("is degraded when any service is down while trust-api is alive", () => {
+    it.each([
+        ["xnat", "down"],
+        ["omop", "degraded"]
+    ] as const)("is degraded when %s is %s while trust-api is alive", (key, status) => {
         const services = healthyServices();
-        services.xnat.status = "down";
-        const t = makeTrust({
-            services,
-            services_updated_at: secondsAgo(5)
-        });
-
-        expect(deriveTrustState(t, NOW)).toBe("degraded");
-    });
-
-    it("is degraded when a service is degraded", () => {
-        const services = healthyServices();
-        services.omop.status = "degraded";
+        services[key].status = status;
         const t = makeTrust({
             services,
             services_updated_at: secondsAgo(5)
@@ -363,5 +361,108 @@ describe("heartbeatText", () => {
 
     it("renders never for an unparseable timestamp instead of NaN", () => {
         expect(heartbeatText("not-a-timestamp", NOW)).toBe("never");
+    });
+});
+
+describe("jobLines", () => {
+    it("lists a trust's in-progress and queued job counts, leaving out a zero", () => {
+        expect(jobLines(makeTrust({
+            jobs_in_progress: 1,
+            jobs_queued: 2
+        }))).toEqual(["1 in progress", "2 queued"]);
+        expect(jobLines(makeTrust({
+            jobs_in_progress: 0,
+            jobs_queued: 3
+        }))).toEqual(["3 queued"]);
+    });
+
+    it("is empty for a trust with no jobs, or a hub that sends no counts", () => {
+        expect(jobLines(makeTrust({
+            jobs_in_progress: 0,
+            jobs_queued: 0
+        }))).toEqual([]);
+        expect(jobLines(makeTrust())).toEqual([]);
+    });
+});
+
+describe("jobModeLabel", () => {
+    it("words the two modes a trust reports, and shows an unknown one as sent", () => {
+        expect(jobModeLabel("pods")).toBe("a pod per job");
+        expect(jobModeLabel("process")).toBe("jobs run in the client container");
+        expect(jobModeLabel("vm")).toBe("vm");
+        // A well-formed mode that is also an Object.prototype key must not resolve to it.
+        expect(jobModeLabel("constructor")).toBe("constructor");
+    });
+
+    it("is null when the trust reports no mode", () => {
+        expect(jobModeLabel(undefined)).toBeNull();
+        expect(jobModeLabel(null)).toBeNull();
+    });
+});
+
+// FLIP#2182: the fl-client on each of the hub's nets, as that net's FL server sees it.
+describe("fl-client rows and the trust's state", () => {
+    const withClient = (overrides: Partial<ITrustResponse> = {}): ITrustResponse => makeTrust({
+        services: {
+            ...healthyServices(),
+            "fl-client": {
+                status: "unknown",
+                version: "v0.16.2",
+                response_ms: null,
+                job_mode: "process"
+            }
+        },
+        services_updated_at: secondsAgo(5),
+        ...overrides
+    });
+    const net = (name: string, status: string | null): IFLStatus => ({
+        name,
+        fl_backend: "flower",
+        online: status !== null,
+        clients: status === null
+            ? []
+            : [{
+                name: "Guy's and St Thomas'",
+                code: "GSTT",
+                online: status === "CONNECTED",
+                status
+            }]
+    });
+
+    it("degrades an otherwise healthy trust when a net does not see its client, and names it", () => {
+        const nets = [net("net-1", "CONNECTED"), net("net-2", "no_reply")];
+
+        expect(deriveTrustState(withClient(), NOW, nets)).toBe("degraded");
+        const derived = deriveTrust(withClient(), NOW, nets);
+        expect(derived._failing).toEqual([{
+            text: "fl-client (net-2) down",
+            status: "down"
+        }]);
+        expect(derived._flClients.map(flClientLabel)).toEqual(["fl-client (net-1)", "fl-client (net-2)"]);
+    });
+
+    it.each([
+        ["every net sees it", [net("net-1", "CONNECTED"), net("net-2", "CONNECTED")]],
+        ["a net did not answer", [net("net-1", "CONNECTED"), net("net-2", null)]],
+        ["there is no FL status", undefined]
+    ])("leaves the trust online when %s", (_why, nets) => {
+        expect(deriveTrustState(withClient(), NOW, nets)).toBe("online");
+    });
+
+    it("keeps an offline trust offline, its caption trust-api alone", () => {
+        const derived = deriveTrust(withClient({ last_heartbeat: secondsAgo(301) }), NOW, [net("net-1", "no_reply")]);
+
+        expect(derived._state).toBe("offline");
+        expect(derived._failing.map(f => f.text)).toEqual(["trust-api down"]);
+    });
+
+    it("gives a trust that reports no FL client no rows, so the FL status cannot degrade it", () => {
+        const t = makeTrust({
+            services: healthyServices(),
+            services_updated_at: secondsAgo(5)
+        });
+
+        expect(flClientRows(t, [net("net-1", "no_reply")])).toEqual([]);
+        expect(deriveTrustState(t, NOW, [net("net-1", "no_reply")])).toBe("online");
     });
 });

@@ -15,67 +15,60 @@
 
 ## :sparkles: Highlights
 
-- **A security hotfix for XNAT** (#1648). XNAT before 1.10.2.1 lets someone who can reach a trust's XNAT web
-  interface, without logging in, create an account with up to site-administrator rights. Every trust's XNAT moves
-  from 1.10.0 to 1.10.2.1; please upgrade promptly.
-- **The first hotfix release.** v0.13.2 is v0.13.1 plus this fix only, cut from a `hotfix/v0.13.2` branch: PRs to
-  `main` may now come from `hotfix/*` branches as well as `develop` (*CONTRIBUTING.md → Hotfixes*). Everything
-  merged to `develop` since v0.13.1 waits for v0.14.0.
-
-## :warning: Breaking Changes
-
-- None.
+- **The Ark+ chest X-ray cohorts are sample data** (#2087). The two synthetic cohorts the Ark+ tutorials and the preprint use are published as `arkplus_project` in trust-data `20261125`, which this release pins: `make -C trust seed KIT=<CODE> PROJECTS=arkplus_project` loads them like any other project. Each partition is one site, `site1` (UK cohort) and `site2` (Thai cohort), made by different generators, so unlike the other projects the two halves deliberately differ. The three Ark+ cohort queries select the training or the evaluation rows.
+- **FL on port 443 for new trusts** (#2095). Production's FL edge also listens on 443. Kits now follow the hub's FL port (`FL_EDGE_PORT`), and a trust that must keep another port sets `FL_EDGE_PORT_OVERRIDE` in its own kit file, which no kit refresh overwrites. Nothing moves until the hub changes its port; existing trusts keep 8002 until then.
+- **The EHR tutorial's data loads on any trust** (#2108). `make -C trust load-synthea-ehr KIT=<CODE>` now uses the kit's OMOP login and port and the trust's half, so it works on a site whose trust-local passwords were changed.
 
 ## :arrows_counterclockwise: Site upgrade
 
 <!-- The prompt to trust operators (FLIP#1204). Sites upgrade on their own schedule and to the
      release their hub runs; this section is how they learn what this release asks of them. -->
 
-- **Required: yes, promptly.** The flaw needs only network access to XNAT. Until a site has upgraded, restrict who
-  can reach its XNAT web port (`XNAT_WEB_PORT`, or the `xnat-web` service on Kubernetes). Releases before {{TAG}}
-  are no longer supported.
-- **Ordering:** any order. The hub runs no XNAT. Until the hub reports {{TAG}}, pass `TAG={{TAG}}` to the upgrade
-  verb, which otherwise defaults to the release the hub reports.
-- **Kubernetes trusts:** required, as for on-prem sites. XNAT's Container Service plugin moves to 3.8.2, which the
-  new XNAT needs.
-- **Refreshed kit needed:** no. The Hub-shared block is unchanged. Remove any `XNAT_TAG` (or `xnat.image.pin`) that
-  holds XNAT back.
+- **Required:** no, for a site on v0.16.0 or v0.16.1, unless it wants the Ark+ cohorts or the EHR data below. A site on v0.15 or older upgrades straight to {{TAG}}, following the [v0.16.0 Site upgrade](https://github.com/londonaicentre/FLIP/releases/tag/v0.16.0) section; it applies unchanged.
+- **Refreshed kit needed:** no.
+- **What the upgrade changes on the node:** NVFLARE's `fl-client-init` sets the kit's server port from `FL_EDGE_PORT` (no change while the hub keeps 8002); Grafana and XNAT's JavaMelody no longer call home (#2089).
 - **Operator command**, on the trust host, from your FLIP checkout:
   ```bash
-  git fetch --tags origin && git checkout {{TAG}}        # the compose files and the verb come from the checkout, not the images
-  sudo -E make upgrade-onprem-trust KIT=<CODE> TAG={{TAG}}
+  git fetch --tags origin && git checkout {{TAG}}
+  make upgrade-onprem-trust KIT=<CODE>
   ```
-  Kubernetes: `make -C trust/deploy/helm upgrade-trust-k8s KIT=<CODE> HUB=<env> TAG={{TAG}}`; EC2: `make -C deploy/providers/AWS upgrade-trust-ec2 KIT=<CODE> HUB=<env> TAG={{TAG}}`, both from a checkout at {{TAG}}. Runbook: *docs → System administrators → Upgrading a site*.
+  Kubernetes: `make -C trust/deploy/helm upgrade-trust-k8s KIT=<CODE> HUB=<env> TAG={{TAG}}`, from a checkout at {{TAG}}.
+- **New sample data, after the upgrade (optional):**
+  - Ark+: `make -C trust seed KIT=<CODE> PROJECTS=arkplus_project` (4.3 GB download). A trust that holds these cohorts from the earlier unmerged loader first runs `make -C trust remove-stray-studies KIT=<CODE> PROJECTS=arkplus_project DRY_RUN=1`, then without `DRY_RUN`, or every study would be in OMOP twice.
+  - EHR: `make -C trust load-synthea-ehr KIT=<CODE>`, after any seed (a `CLEAN=all` seed removes its persons).
 
 ## :bug: Bug Fixes
 
-- Security: XNAT 1.10.0 → 1.10.2.1, the XNAT security hotfix for unauthenticated account creation (no CVE
-  published yet; [XNAT announcement](https://wiki.xnat.org/news/xnat-security-hotfix-releases-1-10-2-1-1-9-3-9-and-1-8-10-6)).
-  The Container Service plugin moves 3.8.1 → 3.8.2, which the new XNAT requires; DQR, Batch Launch and the OHIF
-  viewer are unchanged (#1648).
+- A CSV's all-digit `accession_id` keeps its leading zeros when the canonical tables are built and imported; read as numbers, 476 of the 4,728 Ark+ studies would never have matched their DICOM (#2087).
+- `load-synthea-ehr` with a kit no longer logs in with the dev template's credentials, loads the trust's own half instead of half 1 everywhere, and refuses a trust whose kit turns the sample data off (#2108).
+- The FL API checks a job credential's file name before it removes the earlier credentials, so a refused name leaves them in place (#2033).
+- Each checkout's Flower simulator keeps its own SuperLink state, so a SuperLink another checkout left running can no longer run its jobs (#2070).
+
+## :book: Documentation
+
+- The trust node's outbound table is measured row by row (#2089).
 
 ## :white_check_mark: Release checks
 
-<!-- These checks are release evidence and must be run for v0.13.2. Do not carry forward results
-     from an earlier release. Record the host, date and outcome before merging the release PR. -->
+<!-- The gates that cannot run in CI: no GitHub-hosted runner has a GPU, and both the suite and the smoke test need real hardware and a full stack. Written by `make release-record` from `make release-gates` results — see *Pre-release checklist* in CONTRIBUTING.md. -->
 
-A hotfix runs the checks that exercise its fix (*CONTRIBUTING.md → Hotfixes*). The fix changes XNAT only; no tutorial
-or FL code changed since v0.13.1, so the tutorial suite is not re-run.
+Tutorial suite, on a GPU host:
 
-- [x] Full-platform smoke test, FLARE — `make e2e_smoke` (imports DICOM through XNAT 1.10.2.1): passed against the
-  staging hub with two trusts on `v0.13.2-rc.1`, one on Docker Compose and one on Kubernetes. Each pulled the x-ray
-  cohort into its XNAT (300/300 and 289/300); training reached `RESULTS_UPLOADED`. The query was the tutorial's
-  vocabulary-free variant, because the Kubernetes trust has no core vocabulary loaded.
-- [ ] Full-platform smoke test, Flower — not re-run. The staging hub's only FL net runs NVFLARE, and the fix touches
-  XNAT alone: importing studies into XNAT is the same for both backends, and no FL code changed since v0.13.1.
-- [x] Kubernetes trust on XNAT 1.10.2.1 with Container Service 3.8.2 — `make -C trust/deploy/helm status` (plugin
-  roster matches the values and XNAT loaded all four), `smoke-cstore` (a C-STORE from the PACS logged in
-  `received.log`, no importer failure) and one dcm2niix conversion (container `Complete`, NIfTI resource written):
-  all passed.
-- [x] `make unit_test`: passed (flip-api 2220, flip-ui 1600, data-access-api 464, imaging-api 804, omop-db 115,
-  trust-api 174, trust/xnat 511).
-- [x] Host, date, deployment, and results recorded: 23 Oct 2026, both trusts upgraded in place from v0.12.0 with
-  the release's upgrade verbs (`upgrade-onprem-trust`, `upgrade-trust-k8s`); unit tests on an RTX 5090 workstation.
+- [x] FLARE — `make -C fl-tutorials run-all-tutorials`
+- [x] Flower — `make -C fl-tutorials run-all-tutorials FL_BACKEND=flower`
+- [x] Host and date recorded: NVIDIA GeForce RTX 5090 workstation, 25 November 2026
+
+FLARE: all 11 tutorials passed in 25 min 50 s — arkplus_fine_tuning 2 min 3 s, xray_classification 41 s, 3d_spleen_segmentation_evaluation 1 min 2 s, arkplus_baseline_classification_evaluation 41 s, arkplus_multimodel_classification_evaluation 1 min 17 s, brain_mri_ldm_stage1_autoencoder 6 min 30 s, brain_mri_ldm_stage2_diffusion 2 min 48 s, xray_diffusion 3 min 47 s, 3d_spleen_segmentation 6 min 2 s, biomarker_causal_discovery 28 s, ehr_risk_prediction 31 s.
+Flower: all 6 tutorials passed in 5 min 4 s — xray_classification 35 s, 3d_spleen_segmentation_evaluation 52 s, 3d_prostate_segmentation 44 s, 3d_spleen_segmentation 2 min 5 s, biomarker_causal_discovery 21 s, ehr_risk_prediction 28 s.
+
+Full-platform smoke test, against a running deployment:
+
+- [x] FLARE — `make e2e_smoke`
+- [x] Flower — `make e2e_smoke FL_BACKEND=flower`
+
+Run at `16388b97e` on an isolated instance (`rel0162`) built from that commit — every repo-built image at `:rel0162`, checked by `make release-verify` — started from empty state: FLARE reached RESULTS_UPLOADED in 10 min 17 s; Flower reached RESULTS_UPLOADED in 5 min 9 s.
+
+At the same commit: `make unit_test` passed, `make integration_test` passed.
 
 ## :file_folder: PRs merged in this release
 

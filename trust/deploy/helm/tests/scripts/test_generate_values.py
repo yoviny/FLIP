@@ -120,7 +120,7 @@ def test_the_trust_data_version_maps_through():
 
 
 def test_orthanc_users_come_from_the_kits_orthanc_login():
-    """Compose builds the same map from the same two keys (trust/deploy/compose_trust.*.yml)."""
+    """Compose builds the same map from the same two keys (trust/deploy/compose/compose_trust.*.yml)."""
     _, secrets = generate_values.build_values({"ORTHANC_USERNAME": "admin", "ORTHANC_PASSWORD": 'p"w'})
 
     assert json.loads(secrets["orthanc-registered-users"]) == {"admin": 'p"w'}
@@ -137,3 +137,26 @@ def test_no_orthanc_users_without_both_halves_of_the_login():
     _, secrets = generate_values.build_values({"ORTHANC_USERNAME": "admin"})
 
     assert "orthanc-registered-users" not in secrets
+
+
+def test_the_two_xnat_admin_passwords_reach_two_keys():
+    """First install changes XNAT's factory password to the trust's own, so the two stay apart (FLIP#1692)."""
+    kit = {"XNAT_ADMIN_INITIAL_PASSWORD": "admin", "XNAT_ADMIN_PASSWORD": "own"}  # pragma: allowlist secret
+    _, secrets = generate_values.build_values(kit)
+
+    assert (secrets["xnat-admin-initial-password"], secrets["xnat-admin-password"]) == ("admin", "own")
+
+
+def test_a_kit_without_the_initial_password_leaves_its_key_out():
+    """The chart then uses XNAT's factory `admin`, as for a Secret made before the key existed."""
+    _, secrets = generate_values.build_values({"XNAT_ADMIN_PASSWORD": "own"})
+
+    assert "xnat-admin-initial-password" not in secrets
+    assert secrets["xnat-admin-password"] == "own"  # pragma: allowlist secret
+
+
+def test_kit_host_path_is_under_the_data_root_whatever_fl_kit_dir_says():
+    """A kit with FLIP_DATA_ROOT (FLIP#2113) renders fl-kit/ under it, where KIT_DEST stages and the deploys mount."""
+    kit = {k: v for k, v in _KIT.items() if k != "FL_KIT_DIR"}
+    assert kit_host_path({**kit, "FLIP_DATA_ROOT": "/data/flip/ABC-prod/"}) == "/data/flip/ABC-prod/fl-kit"
+    assert kit_host_path({**_KIT, "FLIP_DATA_ROOT": "/data/flip/ABC-prod"}) == "/data/flip/ABC-prod/fl-kit"

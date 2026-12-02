@@ -13,4 +13,10 @@
 
 ARG BASE_REF=flower-fl-base:dev
 FROM ${BASE_REF}
-ENTRYPOINT ["flower-superlink"]
+
+# The path the SuperLink writes on ECS's read-only root filesystem, where HOME and WORKING_DIR point
+# at it; must stay a VOLUME (FLIP#1795, deploy/aws/AGENTS.md).
+VOLUME ["/tmp"]
+# The supervisor starts flower-superlink with everything after `--` and, when fl-api asks, restarts it
+# with only the selected trusts' SuperNode keys registered (#2162; fl-services/flower/supervisors/).
+ENTRYPOINT ["python", "/opt/flip/supervisors/superlink_supervisor.py", "--"]

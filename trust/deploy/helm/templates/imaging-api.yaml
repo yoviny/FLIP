@@ -38,6 +38,9 @@ data:
   XNAT_AETITLE: {{ .Values.xnat.web.dicomAet | quote }}
   DATA_ACCESS_API_URL: {{ .Values.imagingApi.env.DATA_ACCESS_API_URL | quote }}
   BASE_IMAGES_DOWNLOAD_DIR: {{ .Values.imagingApi.env.BASE_IMAGES_DOWNLOAD_DIR | quote }}
+  COHORT_RECONCILE_MINUTES: {{ .Values.imagingApi.env.COHORT_RECONCILE_MINUTES | quote }}
+  COHORT_REMOVAL_GRACE_HOURS: {{ .Values.imagingApi.env.COHORT_REMOVAL_GRACE_HOURS | quote }}
+  IMAGE_CACHE_RETENTION_HOURS: {{ .Values.imagingApi.env.IMAGE_CACHE_RETENTION_HOURS | quote }}
   ENV: {{ .Values.environment | quote }}
   LOG_LEVEL: {{ .Values.logLevel | quote }}
 ---
@@ -51,6 +54,13 @@ metadata:
     app.kubernetes.io/component: imaging-api
 spec:
   replicas: {{ .Values.imagingApi.replicas }}
+  {{- if include "flip-trust.sharedImagesOneNode" . }}
+  # Shares a ReadWriteOnce volume with fl-client: a surge pod scheduled elsewhere would wait on it
+  # forever, and one on the same node may find no CPU left, so the old pod goes first.
+  strategy:
+    type: Recreate
+    rollingUpdate: null
+  {{- end }}
   selector:
     matchLabels:
       {{- include "flip-trust.selectorLabels" . | nindent 6 }}
@@ -60,6 +70,9 @@ spec:
       labels:
         {{- include "flip-trust.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: imaging-api
+        {{- if include "flip-trust.sharedImagesOneNode" . }}
+        flip/shared-images: "true"
+        {{- end }}
     spec:
       enableServiceLinks: false
       serviceAccountName: {{ include "flip-trust.fullname" . }}-imaging-api
@@ -67,9 +80,9 @@ spec:
       imagePullSecrets:
 {{ include "flip-trust.imagePullSecrets" . | nindent 8 }}
       {{- end }}
-      {{- with .Values.imagingApi.affinity }}
+      {{- with include "flip-trust.sharedImagesAffinity" (dict "affinity" .Values.imagingApi.affinity "root" $) }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        {{- . | nindent 8 }}
       {{- end }}
       containers:
         - name: imaging-api

@@ -17,20 +17,27 @@ process dies first, nothing does: the model stays RUNNING and its net BUSY. This
 is running with its net's FL API and fails the ones the backend has ended or lost.
 """
 
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import cache
 from uuid import UUID
 
-from sqlmodel import Session, col, select
+from sqlmodel import Session, col, func, select
 
 from flip_api.config import get_settings
 from flip_api.db.database import get_engine
-from flip_api.db.models.main_models import FLJob, FLNets, FLScheduler, Model
+from flip_api.db.models.main_models import FLJob, FLJobTrust, FLNets, FLScheduler, Model
 from flip_api.domain.interfaces.fl import IJobMetaData
 from flip_api.domain.schemas.status import FLJobStatus, JobStatus, ModelStatus, NetStatus
+from flip_api.domain.schemas.types import FLBackend
 from flip_api.fl_services.services.fl_scheduler_service import release_scheduler_for_model
-from flip_api.fl_services.services.fl_service import list_backend_jobs
+from flip_api.fl_services.services.fl_service import (
+    UPLOAD_APP_TIMEOUT_SECONDS,
+    abort_job,
+    flower_submit_timeout_seconds,
+    list_backend_jobs,
+)
 from flip_api.model_services.services.model_service import add_log, update_model_status
 from flip_api.utils.logger import logger
 
@@ -54,6 +61,11 @@ class WatchedJob:
     started: datetime | None
     net_name: str
     net_endpoint: str
+    # The model's project id: the NVFLARE study its job runs in, which the FL API lists it under.
+    study: str | None = None
+    # The net's backend and the number of trusts selected for the job, which size a Flower job's limits.
+    fl_backend: FLBackend | None = None
+    trusts: int = 0
 
 
 # A model in one of these was picked up and has not reported a terminal status.
@@ -69,8 +81,15 @@ def find_watched_jobs(session: Session) -> list[WatchedJob]:
     Returns:
         list[WatchedJob]: One entry per running job.
     """
+    trusts = (
+        select(func.count())
+        .select_from(FLJobTrust)
+        .where(FLJobTrust.fl_job_id == FLJob.id)
+        .correlate(FLJob)
+        .scalar_subquery()
+    )
     statement = (
-        select(FLJob, FLNets)
+        select(FLJob, FLNets, Model.project_id, trusts)
         .join(FLScheduler, col(FLScheduler.job_id) == FLJob.id)
         .join(FLNets, col(FLNets.id) == FLScheduler.net_id)
         .join(Model, col(Model.id) == FLJob.model_id)
@@ -88,9 +107,40 @@ def find_watched_jobs(session: Session) -> list[WatchedJob]:
             started=job.started,
             net_name=net.name,
             net_endpoint=net.endpoint,
+            study=str(project_id) if project_id is not None else None,
+            fl_backend=net.fl_backend,
+            trusts=trust_count,
         )
-        for job, net in session.exec(statement).all()
+        for job, net, project_id, trust_count in session.exec(statement).all()
     ]
+
+
+# A Flower job's prepare limit outlasts the hub's waits for its upload and submit by this much, for bundling the app.
+FLOWER_PREPARE_MARGIN_SECONDS = 300
+
+
+def job_timeouts(
+    job: WatchedJob, prepare_timeout: timedelta, start_timeout: timedelta | None
+) -> tuple[timedelta, timedelta | None]:
+    """The prepare and start limits of one job.
+
+    A Flower submit's wait grows with the run's trusts (#2162), so a Flower job's prepare limit is at least the
+    upload and submit waits plus ``FLOWER_PREPARE_MARGIN_SECONDS``, and its start limit grows by as much, keeping
+    the configured time between the two. Any other job has the configured limits.
+
+    Args:
+        job (WatchedJob): The job.
+        prepare_timeout (timedelta): The configured prepare limit.
+        start_timeout (timedelta | None): The configured start limit, None for no limit.
+
+    Returns:
+        tuple[timedelta, timedelta | None]: The job's prepare and start limits.
+    """
+    if job.fl_backend != FLBackend.FLOWER:
+        return prepare_timeout, start_timeout
+    waits = UPLOAD_APP_TIMEOUT_SECONDS + flower_submit_timeout_seconds(job.trusts) + FLOWER_PREPARE_MARGIN_SECONDS
+    longer = max(timedelta(seconds=waits) - prepare_timeout, timedelta(0))
+    return prepare_timeout + longer, None if start_timeout is None else start_timeout + longer
 
 
 def why_job_is_dead(
@@ -98,6 +148,7 @@ def why_job_is_dead(
     backend_jobs: list[IJobMetaData] | None,
     now: datetime,
     prepare_timeout: timedelta,
+    start_timeout: timedelta | None = None,
 ) -> str | None:
     """Say why a job the hub believes is running has in fact ended, or None if it has not.
 
@@ -106,6 +157,8 @@ def why_job_is_dead(
         backend_jobs (list[IJobMetaData] | None): Every job on the job's net, or None if its FL API could not say.
         now (datetime): The current UTC time, naive like ``FLJob.started``.
         prepare_timeout (timedelta): How long after pickup a job may still have no backend id.
+        start_timeout (timedelta | None): How long after pickup the backend may still hold the job unstarted. None
+            for no limit.
 
     Returns:
         str | None: The log line to show on the model, or None while the job is alive or its state unknown.
@@ -125,6 +178,19 @@ def why_job_is_dead(
     statuses = {j.status for j in backend_jobs if j.job_id == job.fl_backend_job_id}
     if not statuses:
         return f"The FL server on {job.net_name} no longer has this job, for example because it restarted."
+    if (
+        statuses == {FLJobStatus.PENDING}
+        and start_timeout is not None
+        and job.started is not None
+        and now - job.started > start_timeout
+    ):
+        # FLARE never tries to schedule a job while no client at all is connected to its server, so it never
+        # gives up on one either (FLIP#1133).
+        minutes = int(start_timeout.total_seconds() // 60)
+        return (
+            f"The FL server on {job.net_name} did not start this job within {minutes} minutes, "
+            "for example because the selected trusts never connected."
+        )
     if statuses & _ALIVE:
         return None
     for status, reason in _ENDED.items():
@@ -171,10 +237,26 @@ def _fail_job(job: WatchedJob, reason: str, session: Session) -> bool:
     return True
 
 
-def _list_or_unknown(net_endpoint: str) -> list[IJobMetaData] | None:
+def _abort_if_still_held(job: WatchedJob, backend_jobs: list[IJobMetaData] | None) -> None:
+    """Abort a job its backend still holds, so it cannot start after its model has failed (FLIP#1133).
+
+    Only a job failed for never starting is still listed as alive. A failed abort is logged and does not stop
+    the model being failed.
+    """
+    if job.fl_backend_job_id is None or not any(
+        j.job_id == job.fl_backend_job_id and j.status in _ALIVE for j in backend_jobs or []
+    ):
+        return
+    try:
+        abort_job(job.net_endpoint, job.fl_backend_job_id, job.study)
+    except Exception:
+        logger.exception({"message": "Could not abort an FL job that never started", "model": job.model_id})
+
+
+def _list_or_unknown(net_endpoint: str, studies: list[str]) -> list[IJobMetaData] | None:
     """List one net's jobs, or None for any error, so one broken net cannot stop the others being watched."""
     try:
-        return list_backend_jobs(net_endpoint)
+        return list_backend_jobs(net_endpoint, studies)
     except Exception:
         logger.exception(f"Could not list the jobs on {net_endpoint}")
         return None
@@ -186,12 +268,16 @@ class JobWatchdog:
 
     Args:
         strikes (int): Consecutive ticks a job must look dead before its model is failed.
-        prepare_timeout (timedelta): How long after pickup a job may still have no backend id.
+        prepare_timeout (timedelta): How long after pickup a job may still have no backend id; longer for a
+            Flower job, on the defaults always (``job_timeouts``).
+        start_timeout (timedelta | None): How long after pickup the backend may still hold the job unstarted;
+            longer by as much as the prepare limit is.
     """
 
-    def __init__(self, strikes: int, prepare_timeout: timedelta) -> None:
+    def __init__(self, strikes: int, prepare_timeout: timedelta, start_timeout: timedelta | None = None) -> None:
         self.strikes = strikes
         self.prepare_timeout = prepare_timeout
+        self.start_timeout = start_timeout
         self._looked_dead: dict[UUID, int] = {}
 
     def tick(self, session: Session, now: datetime) -> list[UUID]:
@@ -205,13 +291,19 @@ class JobWatchdog:
             list[UUID]: The ids of the models this tick set to ERROR.
         """
         jobs = find_watched_jobs(session)
-        endpoints = {job.net_endpoint for job in jobs if job.fl_backend_job_id is not None}
-        backend_jobs = {endpoint: _list_or_unknown(endpoint) for endpoint in endpoints}
+        studies: dict[str, set[str]] = defaultdict(set)
+        for job in jobs:
+            if job.fl_backend_job_id is not None:
+                named = studies[job.net_endpoint]
+                if job.study:
+                    named.add(job.study)
+        backend_jobs = {endpoint: _list_or_unknown(endpoint, sorted(named)) for endpoint, named in studies.items()}
 
         failed: list[UUID] = []
         looked_dead: dict[UUID, int] = {}
         for job in jobs:
-            reason = why_job_is_dead(job, backend_jobs.get(job.net_endpoint), now, self.prepare_timeout)
+            prepare_timeout, start_timeout = job_timeouts(job, self.prepare_timeout, self.start_timeout)
+            reason = why_job_is_dead(job, backend_jobs.get(job.net_endpoint), now, prepare_timeout, start_timeout)
             if reason is None:
                 continue
             count = self._looked_dead.get(job.job_id, 0) + 1
@@ -226,6 +318,7 @@ class JobWatchdog:
                     }
                 )
                 continue
+            _abort_if_still_held(job, backend_jobs.get(job.net_endpoint))
             try:
                 if _fail_job(job, reason, session):
                     failed.append(job.model_id)
@@ -248,6 +341,7 @@ def _watchdog() -> JobWatchdog:
     return JobWatchdog(
         strikes=settings.FL_JOB_WATCHDOG_STRIKES,
         prepare_timeout=timedelta(minutes=settings.FL_JOB_PREPARE_TIMEOUT_MINUTES),
+        start_timeout=timedelta(minutes=settings.FL_JOB_START_TIMEOUT_MINUTES),
     )
 
 

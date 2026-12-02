@@ -11,16 +11,16 @@
 
 APP_DIR := $(CURDIR)
 
-# Run job.py in the flip-utils environment with the `full` ML extra — the same package set the
-# flare-fl-base FL image installs (`uv sync --extra full`), so a local SimEnv run matches the deployed
+# Run job.py in the flip-utils environment with the `nvflare` and `full` extras — the same package set the
+# flare-fl-base FL image installs (`uv sync --extra nvflare --extra full`), so a local SimEnv run matches the deployed
 # image. A bare `uv run` would resolve to the repo-root venv, which has no torch/nvflare/monai.
 FLIP_UTILS := $(abspath $(APP_DIR)/../../../../flip-utils)
-UV_RUN := uv run --project $(FLIP_UTILS) --extra full
+UV_RUN := uv run --project $(FLIP_UTILS) --extra nvflare --extra full
 
 # --- Load app-specific env ---
 ifneq ("$(wildcard .env.app)","")
 include ./.env.app
-export $(shell sed 's/=.*//' ./.env.app)
+export $(shell sed -n 's/^[[:space:]]*\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' ./.env.app)
 endif
 
 .PHONY: run export sim download-checkpoints clean

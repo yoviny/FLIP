@@ -59,7 +59,7 @@ and the render failures and the clean-up of a hand-made Service in
 
 ### 2.7 C-ECHO Passes, C-STORE Aborts (`AbstractMethodError` in dicom.log)
 
-The symptom, the three reasons an `xnat-web` pod keeps an old plugin roster, and the fix are in the docs:
+The symptom, the three reasons an `xnat-web` pod keeps an old image, and the fix are in the docs:
 [C-ECHO passes, C-STORE aborts](https://londonaicentreflip.readthedocs.io/en/latest/troubleshooting/trust-node-kubernetes.html#ts-k8s-cstore-aborts). The deploy timeout behind reason 3 is
 [Deploy fails with resource Job/…/xnat-init not ready](https://londonaicentreflip.readthedocs.io/en/latest/troubleshooting/trust-node-kubernetes.html#ts-k8s-xnat-init-timeout).
 
@@ -116,19 +116,29 @@ A failing run that names *no received.log line and no new prearchive object* mea
 association went somewhere that is not this XNAT — check the SCP receiver Orthanc dialled
 (§2.1) before suspecting the plugins.
 
+### 2.8 xnat-db Crash-Loops on Upgrade (no `postgres` role)
+
+Moved to the docs: [xnat-db crash-loops on upgrade: no postgres role](https://londonaicentreflip.readthedocs.io/en/latest/troubleshooting/trust-node-kubernetes.html#ts-k8s-xnat-db-roles).
+
+The postStart hook connects as `postgres` or, on a volume first initialised by a chart that rendered
+`POSTGRES_USER`, as the application role itself (FLIP#1658). The behaviour is pinned by
+`tests/test_xnat_db_poststart_roles.py`, which runs the rendered hook body against stubbed psql clients for
+both layouts.
+
 ---
 
 ## 6. Debug Scripts
 
 A collection of diagnostic scripts is available in `/tmp/` on the development
-machine and in `trust/deploy/helm/scripts/`. Key scripts:
+machine and in the chart: `sync_k8s_kit.py` and `check_status.py` at `trust/deploy/helm/`,
+the rest in `trust/deploy/helm/scripts/`. Key scripts:
 
 | Script | Purpose |
 |--------|---------|
 | `sync_k8s_kit.py` | Sync a registered trust kit into the cluster (Secret + override) |
 | `smoke-cstore.sh` | Drive a real C-STORE through the PACS and verify XNAT received it (§2.7) |
 | `cstore_verdict.py` | The smoke's verdict logic, unit-tested without a cluster (§2.7) |
-| `check_status.py` | Full deployment smoke, including the plugin-roster comparison (§2.7) |
+| `check_status.py` | Full deployment smoke, including XNAT's plugins and DQR route |
 
 ### Available Tools on DCMTK Pod
 
@@ -226,9 +236,9 @@ DNS:fl-server-net-1, DNS:fl.stag.flip.aicentre.co.uk
 
 **Fix:** Add both SANs when regenerating the certificate (see §7.2 config above).
 
-The `hostAliases` in the fl-client deployment map `fl-server-net-1` to the
-NLB IPs, so clients resolve the hostname correctly but the server must present
-a cert that matches the hostname the client uses to connect.
+The client connects by the hub's public FL name from its kit, so the server must
+present a cert that carries that name. The chart sets no `hostAliases` by default;
+`flClient.hostAliases` is there for a site whose DNS cannot resolve the FL name.
 
 ### 7.4 Signature PSS Padding Mismatch
 
@@ -326,104 +336,7 @@ source the script instead:
 command: ["/bin/sh", "-c", ". /opt/nvflare/startup/start.sh && wait"]
 ```
 
-### 7.7 AWS Credentials Expired in K8s Secret
-
-**Symptom:** fl-client pod logs show `AccessDenied` when trying to download
-participant kit from S3. The omop-db vocab-load Job (the chart's only AWS-bearing Job) also fails with S3 errors.
-
-**Root Cause:** The K8s Secret `aws-credentials` (mounted by init containers)
-contains stale AWS SSO credentials. SSO sessions expire after 12-24 hours.
-
-**Check:**
-```bash
-kubectl exec -n flip-trust <pod> -- aws sts get-caller-identity \
-  --profile flipstag 2>/dev/null || echo "Credentials expired"
-```
-
-**Fix:** Refresh credentials on the host and re-create the Secret:
-```bash
-aws sso login --profile flipstag
-
-# Re-create K8s secret with fresh credentials
-kubectl create secret generic aws-credentials \
-  -n flip-trust \
-  --from-file=$HOME/.aws/credentials \
-  --from-file=$HOME/.aws/config \
-  --dry-run=client -o yaml | kubectl apply -f -
-```
-
-Pod init containers must be restarted after secret update (delete pods to
-force re-init).
-
-### 7.8 EFS Sync Permission Issues (Root vs UID 1001)
-
-**Symptom:** Certs are present on the EFS when written via the root access
-point (`fsap-...`, UID 0), but the fl-server container (running as UID 1001)
-cannot read them, or the running server picks up stale old certs.
-
-**Root Cause:** EFS has multiple access points for the same filesystem path.
-The root AP (`fsap-02c45969fbdf3d9c1`, UID 0) and the fl-server AP
-(`fsap-0ffebc76dcf840674`, UID 1001) both point to the same
-`/fl-server-net-1/startup/` path, but files written via one AP are visible
-from the other. However, if the fl-server caches the directory listing at
-startup, a new EFS sync while the server is running won't take effect until
-the server is restarted.
-
-**Check:**
-```bash
-# Verify cert content through fl-server's access point
-TASK_ARN=$(aws ecs run-task --task-definition efs-sync:1 ...)
-aws ecs execute-command --task $TASK --container app \
-  --command "md5sum /opt/nvflare/startup/rootCA.pem"
-```
-
-**Fix:** Always force a new deployment after EFS cert sync:
-```bash
-aws ecs update-service --cluster flip-cluster --service fl-server-net-1 \
-  --force-new-deployment
-```
-
-### 7.9 Container Image Pull from Private ECR
-
-**Symptom:** Pod in `ErrImagePull` / `ImagePullBackOff` status. Fl-server ECS
-task fails with `CannotPullContainerError`.
-
-**Root Cause:** The FLARE container images are hosted in a private ECR
-repository (the `<ecr-account-id>` account in `eu-west-2`). The K8s cluster or ECS
-task execution role lacks permissions to pull from this repository.
-
-**Fix (K8s):** Create an `imagePullSecret` with ECR credentials:
-```bash
-# Generate ECR auth token
-ecr_password=$(aws ecr get-login-password --profile flipstag --region eu-west-2)
-kubectl create secret docker-registry ecr-cred \
-  --docker-server=<ecr-account-id>.dkr.ecr.eu-west-2.amazonaws.com \
-  --docker-username=AWS \
-  --docker-password="$ecr_password" \
-  -n flip-trust
-```
-
-Then reference it in the Helm values:
-```yaml
-flClient:
-  imagePullSecrets:
-    - name: ecr-cred
-```
-
-**Fix (ECS):** Ensure the ECS task execution role has:
-```json
-{
-  "Effect": "Allow",
-  "Action": [
-    "ecr:GetDownloadUrlForLayer",
-    "ecr:BatchGetImage",
-    "ecr:BatchCheckLayerAvailability"
-  ],
-  "Resource": "arn:aws:ecr:eu-west-2:<ecr-account-id>:repository/*"
-}
-```
-
-### 7.10 gRPC Async Connect Fails on Kernel 7 (Ubuntu 26.04)
+### 7.7 gRPC Async Connect Fails on Kernel 7 (Ubuntu 26.04)
 
 **Symptom:** fl-client pod crash-loops with no FLARE registration output.
 The pod logs end at `STARTING CLIENT...` with no further output. After

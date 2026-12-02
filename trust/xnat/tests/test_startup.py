@@ -250,11 +250,10 @@ def test_readiness_probe_authenticates_against_both_routes(tmp_path: Path) -> No
 
 
 def test_without_the_flag_the_wait_takes_the_dqr_route_alone(tmp_path: Path) -> None:
-    """The xnat-init pod sees the image's baked jars, which the running XNAT never loads.
+    """The xnat-init pod's jars may be a newer pull than the running XNAT's, so without the flag none is read.
 
-    The dangerous direction is a plugin the image carries but xnat.web.plugins.urls does not: a
-    roster read from that disk would wait out the whole budget for it on every install and upgrade.
-    So without the flag no jar is read at all — an unreadable one included.
+    A roster read from a disk XNAT never loaded would wait out the whole budget for a plugin XNAT
+    does not have, on every install and upgrade — an unreadable jar included.
     """
     jars = {**PLUGIN_JARS, "baked-only-1.0.jar": "bakedOnlyPlugin"}
     env = _readiness_env(tmp_path, jars=jars, listed=declared_ids(), roster=False)
@@ -276,7 +275,7 @@ def test_without_the_flag_the_dqr_wait_stays_bounded_and_fail_loud(tmp_path: Pat
 
 
 def test_the_charts_init_job_does_not_ask_for_the_roster() -> None:
-    """Its pod sees the image's baked jars, not the ones the running XNAT loaded (see the script header).
+    """A mutable tag can be rebuilt between its pull and xnat-web's (see the script header).
 
     The Compose recipe that does set the flag is pinned by test_container_lookup.py.
     """
@@ -551,7 +550,7 @@ def _kit_tree(tmp_path: Path) -> Path:
     here aborts the parse and reads as a loop that never ran.
     """
     (tmp_path / "deploy").mkdir()
-    for fragment in ("env_mode.mk", "fl_backend.mk", "instance.mk", "portable.mk"):
+    for fragment in ("data_root.mk", "env_mode.mk", "fl_backend.mk", "instance.mk", "portable.mk"):
         shutil.copy(REPO_ROOT / "deploy" / fragment, tmp_path / "deploy" / fragment)
     trust_dir = tmp_path / "trust"
     (trust_dir / "xnat").mkdir(parents=True)
@@ -712,6 +711,8 @@ def _docker_stub(
         f"  printf '%s\\n' '{networks}'\n"
         "  exit 0\n"
         "fi\n"
+        # down-fl-clients-kit lists its clients from the composed config (FLIP#1677).
+        'case "$*" in *" config --services"*) echo fl-client-net-1 ;; esac\n'
         "exit 0\n",
     )
     return _make_env({**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FLIP_INSTANCE": ""})
@@ -848,6 +849,35 @@ def test_xnat_network_guard_refuses_a_trust_on_a_different_instance(tmp_path: Pa
     assert "b-trust1 is on: deploy_trust-network-1" in combined, combined
 
 
+def test_xnat_network_guard_reads_imaging_api_not_the_fl_client(tmp_path: Path) -> None:
+    """The fl-client is on its own network, on no trust network (FLIP-SR-102), so it is no evidence.
+
+    The guard used to read whichever container of the project `docker ps` listed first; with the
+    fl-client listed first it refused every bring-up of a correctly placed XNAT.
+    """
+    trust_dir = _kit_tree(tmp_path)
+    bin_dir = tmp_path / "docker-stub-bin"
+    bin_dir.mkdir()
+    _write_executable(
+        bin_dir / "docker",
+        "#!/bin/sh\n"
+        'case "$1 $*" in\n'
+        '  "ps "*"service=imaging-api"*) echo imagingapi0001 ;;\n'
+        '  "ps "*"compose.project="*) echo flclient00001; echo imagingapi0001 ;;\n'
+        "  \"inspect \"*flclient00001*) echo 'trust1_fl-clients ' ;;\n"
+        "  \"inspect \"*imagingapi0001*) echo 'deploy_trust-network-1 trust1_fl-clients ' ;;\n"
+        "esac\nexit 0\n",
+    )
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    env.pop("FLIP_INSTANCE", None)
+
+    result = _run_kit_target(REPO_ROOT / "trust" / "xnat" / "Makefile", "create-xnat-network", trust_dir / "xnat", env)
+
+    combined = result.stdout + result.stderr
+    assert result.returncode == 0, f"the fl-client's network was read as the trust's\n{combined}"
+    assert "XNAT would use" not in combined, combined
+
+
 def test_xnat_network_guard_ignores_another_instances_trust(tmp_path: Path) -> None:
     """The guard must read *our* instance's trust, not whoever owns the unprefixed project.
 
@@ -924,13 +954,8 @@ def test_abs_or_relative_to_only_joins_relative_values(tmp_path: Path, value: st
     assert result.stdout.strip() == expected
 
 
-def test_a_trust_on_any_slot_gets_its_own_network(tmp_path: Path) -> None:
-    """up-trust attaches to deploy_trust-network-<slot>; create-networks only ever made 1 and 2.
-
-    A trust the hub gave slot Trust_3 (the Azure node on LZA stag, FLIP#1390) created every
-    container and then failed "network deploy_trust-network-3 not found". Driven against a stub
-    docker so the test proves the network is created, not that a recipe mentions it.
-    """
+def _slot3_tree(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
+    """A kit tree whose AZ1 kit is on slot Trust_3, plus a stub docker that records its calls."""
     trust_dir = _kit_tree(tmp_path)
     (trust_dir / ".env.AZ1.development").write_text("FL_KIT_SLOT=Trust_3\nFL_KIT_SLOT_NUMBER=3\n")
     bin_dir = tmp_path / "bin"
@@ -941,9 +966,12 @@ def test_a_trust_on_any_slot_gets_its_own_network(tmp_path: Path) -> None:
         f'#!/bin/sh\necho "$@" >> "{record}"\n[ "$1 $2" = "network inspect" ] && exit 1\nexit 0\n',
     )
     env = _make_env({**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"})
+    return trust_dir, record, env
 
-    result = subprocess.run(
-        ["make", "-f", str(REPO_ROOT / "trust" / "Makefile"), "create-trust-network", "KIT=AZ1", "FL_BACKEND=nvflare"],
+
+def _trust_make(trust_dir: Path, env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["make", "-f", str(REPO_ROOT / "trust" / "Makefile"), *args, "FL_BACKEND=nvflare"],
         cwd=trust_dir,
         env=env,
         check=False,
@@ -952,6 +980,18 @@ def test_a_trust_on_any_slot_gets_its_own_network(tmp_path: Path) -> None:
         timeout=60,
     )
 
+
+def test_a_trust_on_any_slot_gets_its_own_network(tmp_path: Path) -> None:
+    """up-trust attaches to deploy_trust-network-<slot>; create-networks only ever made 1 and 2.
+
+    A trust the hub gave slot Trust_3 (the Azure node on LZA stag, FLIP#1390) created every
+    container and then failed "network deploy_trust-network-3 not found". Driven against a stub
+    docker so the test proves the network is created, not that a recipe mentions it.
+    """
+    trust_dir, record, env = _slot3_tree(tmp_path)
+
+    result = _trust_make(trust_dir, env, "create-trust-network", "KIT=AZ1")
+
     assert result.returncode == 0, result.stderr
     assert "network create --driver overlay --attachable deploy_trust-network-3" in record.read_text()
 
@@ -959,33 +999,15 @@ def test_a_trust_on_any_slot_gets_its_own_network(tmp_path: Path) -> None:
         line for line in (REPO_ROOT / "trust" / "Makefile").read_text().splitlines() if line.startswith("up-trust:")
     )
     assert "create-trust-network" in up_trust.split(":", 1)[1], "up-trust must create its network before compose"
+    ec2_recipe = (REPO_ROOT / "trust" / "Makefile").read_text().split("\nup-trust-ec2:", 1)[1].split("\n\n", 1)[0]
+    assert "create-trust-network" in ec2_recipe.split(" up -d", 1)[0], "so must up-trust-ec2 (FLIP#1277)"
 
 
 def test_recreate_networks_brings_back_the_slot_network(tmp_path: Path) -> None:
     """remove-networks drops the kit's slot network and recreate-networks makes it again."""
-    trust_dir = _kit_tree(tmp_path)
-    (trust_dir / ".env.AZ1.development").write_text("FL_KIT_SLOT=Trust_3\nFL_KIT_SLOT_NUMBER=3\n")
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    record = tmp_path / "docker-calls"
-    _write_executable(
-        bin_dir / "docker",
-        f'#!/bin/sh\necho "$@" >> "{record}"\n[ "$1 $2" = "network inspect" ] && exit 1\nexit 0\n',
-    )
-    env = _make_env({**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"})
+    trust_dir, record, env = _slot3_tree(tmp_path)
 
-    def run(*args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["make", "-f", str(REPO_ROOT / "trust" / "Makefile"), *args, "FL_BACKEND=nvflare"],
-            cwd=trust_dir,
-            env=env,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-
-    result = run("recreate-networks", "KIT=AZ1")
+    result = _trust_make(trust_dir, env, "recreate-networks", "KIT=AZ1")
 
     assert result.returncode == 0, result.stderr
     calls = record.read_text().splitlines()
@@ -994,7 +1016,7 @@ def test_recreate_networks_brings_back_the_slot_network(tmp_path: Path) -> None:
     assert "network create --driver overlay --attachable deploy_trust-network-3" in calls
 
     record.unlink()
-    result = run("recreate-networks")
+    result = _trust_make(trust_dir, env, "recreate-networks")
 
     assert result.returncode == 0, "without a KIT (the root Makefile's call) nothing slot-specific runs"
     assert "trust-network-3" not in record.read_text()

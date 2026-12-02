@@ -10,7 +10,7 @@
 # limitations under the License.
 #
 
-FROM orthancteam/orthanc:25.12.2
+FROM orthancteam/orthanc:26.11.1
 
 # FLIP-PT-091: HTTP basic auth is always enforced. Users come from
 # ORTHANC__REGISTERED_USERS, injected at runtime — compose builds it from the
@@ -27,9 +27,29 @@ FROM orthancteam/orthanc:25.12.2
 # /orthanc/ proxy.
 ENV ORTHANC__AUTHENTICATION_ENABLED=true
 
+# DICOM: an AE title Orthanc does not know may not C-STORE (FLIP-SR-102). FLIP's one peer, XNAT,
+# only queries and retrieves; the studies reach Orthanc by its REST API (seeding), never by C-STORE.
+# A site that relays from a hospital PACS through Orthanc must register that PACS's storing AE title
+# as a modality. C-FIND, C-MOVE and C-GET from an unknown AE are refused by Orthanc's own defaults.
+ENV ORTHANC__DICOM_ALWAYS_ALLOW_STORE=false
+
 COPY --chmod=0755 flip-entrypoint.sh /flip-entrypoint.sh
 
-# Run as the non-root orthanc user (UID 999) shipped by the base image.
+# The container also runs as a kit's FLIP_UID (FLIP#1731), which owns neither /etc/hostid nor
+# the plugin files. The base entrypoint writes a random /etc/hostid on a container's first start
+# (the image ships it as `not-generated`; the hostid keeps DCMTK's UID generation off DNS), so the
+# file is made writable. Its configurator hard-links each enabled plugin into
+# /usr/share/orthanc/plugins at start, which a foreign uid cannot do: the kernel's
+# protected_hardlinks refuses a link to a .so it does not own, and the directory is orthanc's. It
+# skips a link that already exists, so the two the base image enables by default are linked here.
+# Enabling another plugin needs the image's own uid.
+USER root
+RUN chmod 666 /etc/hostid \
+    && ln /usr/share/orthanc/plugins-available/libOrthancGdcm.so \
+          /usr/share/orthanc/plugins-available/libOrthancExplorer2.so \
+          /usr/share/orthanc/plugins/
+
+# Run as the non-root orthanc user (UID 999) shipped by the base image, or as a kit's FLIP_UID.
 # Every pre-start write the entrypoint performs is 999-safe: /etc/hostid is
 # owned by orthanc (so the random hostid is written in place), the generated
 # config is written to /tmp/orthanc.json, and /var/lib/orthanc is orthanc-owned.
@@ -40,6 +60,6 @@ COPY --chmod=0755 flip-entrypoint.sh /flip-entrypoint.sh
 USER orthanc
 
 # Setting ENTRYPOINT resets the CMD inherited from the base image — restate it
-# (base 25.12.2: ENTRYPOINT ["/docker-entrypoint.sh"], CMD ["/tmp/orthanc.json"]).
+# (base 26.11.1: ENTRYPOINT ["/docker-entrypoint.sh"], CMD ["/tmp/orthanc.json"]).
 ENTRYPOINT ["/flip-entrypoint.sh"]
 CMD ["/tmp/orthanc.json"]

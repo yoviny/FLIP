@@ -31,9 +31,8 @@ def test_cohort_query_threshold_defaults_to_ten():
 def test_cohort_query_threshold_coerces_empty_to_default(value):
     """An empty value must fall back to the default rather than fail validation.
 
-    The service Makefile exports kit-file names with ``sed 's/=.*//'``, stripping the value
-    from every line including commented ones — so a commented-out entry reaches the process
-    as an empty string. Without coercion pydantic rejects it against ``int`` at import,
+    A kit line with no value reaches the process as an empty string. Without coercion
+    pydantic rejects it against ``int`` at import,
     which takes down the service and every test that imports it.
     """
     assert Settings(COHORT_QUERY_THRESHOLD=value).COHORT_QUERY_THRESHOLD == DEFAULT_COHORT_QUERY_THRESHOLD
@@ -54,15 +53,19 @@ def test_cohort_query_threshold_accepts_operator_override():
     assert Settings(COHORT_QUERY_THRESHOLD="25").COHORT_QUERY_THRESHOLD == 25
 
 
-@pytest.mark.parametrize("value", [0, -1, "0", "-5"])
-def test_cohort_query_threshold_rejects_non_positive(value):
-    """A non-positive threshold must fail loudly rather than disable the control.
+@pytest.mark.parametrize("value", [10, "10", "11"])
+def test_cohort_query_threshold_accepts_the_floor_and_above(value):
+    assert Settings(COHORT_QUERY_THRESHOLD=value).COHORT_QUERY_THRESHOLD == int(value)
 
-    ``COHORT_QUERY_THRESHOLD=0`` would turn off every check that reads it at once: both
-    row-level gates (``len(df) < 0`` is never true, so ``/cohort/dataframe`` and
-    ``/cohort/accession-ids`` would release any cohort, including a single patient) and the
-    statistics suppression on ``/cohort``. Settings are built at import, so rejecting here
-    means the service refuses to start instead of running with the floor silently removed.
+
+@pytest.mark.parametrize("value", [0, -1, "0", "-5", 1, "5", 9, "9"])
+def test_cohort_query_threshold_rejects_values_below_the_floor(value):
+    """A threshold below the shipped 10 must fail loudly rather than weaken the control (FLIP#870).
+
+    ``0`` would turn off every check that reads it at once (both row-level gates and the
+    statistics suppression on ``/cohort``), and ``1`` would release a cohort of one patient.
+    Settings are built at import, so rejecting here means the service refuses to start instead
+    of running below the platform floor.
     """
     with pytest.raises(ValidationError):
         Settings(COHORT_QUERY_THRESHOLD=value)
@@ -154,5 +157,5 @@ def test_no_document_means_no_policy(reload_config):
 
 @pytest.mark.parametrize("value", ["", None])
 def test_snapshot_max_bytes_coerces_empty_to_default(value):
-    """A commented-out kit-file entry arrives empty and must fall back to the shipped cap."""
+    """A kit-file entry with no value arrives empty and must fall back to the shipped cap."""
     assert Settings(SNAPSHOT_MAX_BYTES=value).SNAPSHOT_MAX_BYTES == Settings().SNAPSHOT_MAX_BYTES

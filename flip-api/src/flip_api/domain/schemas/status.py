@@ -33,6 +33,8 @@ class ClientStatus(StrEnum):
     # Flower FL API returns
     CONNECTED = "CONNECTED"
     DISCONNECTED = "DISCONNECTED"
+    # The trust is on the net but not selected for the current run, so the SuperLink does not admit it.
+    NOT_IN_RUN = "NOT_IN_RUN"
 
 
 class JobStatus(Enum):
@@ -62,16 +64,6 @@ class ModelStatus(Enum):
     # upload step. Appended last to keep the native Postgres enum order consistent
     # between fresh databases and ones migrated via ALTER TYPE ... ADD VALUE.
     RESULTS_UPLOAD_FAILED = "RESULTS_UPLOAD_FAILED"
-
-    @classmethod
-    def _missing_(cls, value: object) -> "ModelStatus | None":
-        # Back-compat alias: fl-server images deploy separately from flip-api, so a
-        # pre-rename fl-server may still report "TRAINING_STARTED" (#782). Accept it
-        # as RUNNING until every deployed FL image is post-rename — removal is
-        # tracked in #803.
-        if value == "TRAINING_STARTED":
-            return cls.RUNNING
-        return None
 
 
 class NetStatus(Enum):

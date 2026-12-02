@@ -20,6 +20,7 @@
 // trust-api builds) every non-core service is "unknown", which never degrades —
 // reproducing the page's original heartbeat-only behavior exactly.
 
+import type { IFLStatus } from "@/services/fl-service";
 import { IServiceHealth, ITrustResponse, SERVICE_STATUSES, ServiceStatus } from "@/services/trust-service";
 import { apiTimestampMs, relativeAgeLabel } from "@/utils/helpers";
 
@@ -121,6 +122,8 @@ export interface IDerivedTrust extends ITrustResponse {
     _state: TrustState;
     _services: IDerivedService[];
     _failing: IFailingService[];
+    // The fl-client on each of the hub's nets (flClientRows); empty until the trust reports an FL client.
+    _flClients: IFLClientRow[];
 }
 
 // Trust-state display vocabulary, shared by the page's status pills and the
@@ -187,27 +190,38 @@ export const deriveServices = (t: ITrustResponse, nowMs: number = Date.now()): I
     });
 };
 
+export const isFailing = (s: IDerivedService): s is IDerivedService & { status: FailingStatus } =>
+    s.status === "down" || s.status === "degraded";
+
+const trustApiDown = (services: IDerivedService[]): boolean =>
+    services.find(s => s.key === "trust-api")?.status === "down";
+
 // The design's pure state derivation over an already-derived row set: trust-api
 // down → Offline; any service down/degraded → Degraded; else Online. "unknown"
 // never degrades.
 export const stateFromServices = (services: IDerivedService[]): TrustState => {
-    if (services.find(s => s.key === "trust-api")?.status === "down") return "offline";
-    if (services.some(s => s.status === "down" || s.status === "degraded")) return "degraded";
+    if (trustApiDown(services)) return "offline";
+    if (services.some(isFailing)) return "degraded";
 
     return "online";
 };
 
-export const deriveTrustState = (t: ITrustResponse, nowMs: number = Date.now()): TrustState =>
-    stateFromServices(deriveServices(t, nowMs));
+// An fl-client a net's FL server does not see keeps the trust out of that net's jobs (FLIP#2182), so it degrades
+// the trust like any failing service; trust-api down still makes it Offline.
+const withFLClients = (state: TrustState, flClients: IFLClientRow[]): TrustState =>
+    (state === "online" && flClients.some(r => r.status === "down") ? "degraded" : state);
 
-export const isFailing = (s: IDerivedService): s is IDerivedService & { status: FailingStatus } =>
-    s.status === "down" || s.status === "degraded";
+export const deriveTrustState = (
+    t: ITrustResponse,
+    nowMs: number = Date.now(),
+    flNets?: IFLStatus[] | null
+): TrustState => withFLClients(stateFromServices(deriveServices(t, nowMs)), flClientRows(t, flNets));
 
 // Caption parts for a non-online row ("XNAT down · OMOP degraded"), down first —
 // except when trust-api is down, where the caption collapses to just that, since
 // nothing else can be known about a trust that isn't reporting.
 export const failingFromServices = (services: IDerivedService[]): IFailingService[] => {
-    if (services.find(s => s.key === "trust-api")?.status === "down") {
+    if (trustApiDown(services)) {
         return [
             {
                 text: "trust-api down",
@@ -224,17 +238,108 @@ export const failingFromServices = (services: IDerivedService[]): IFailingServic
     }));
 };
 
-// Derive every health-related field for one trust, in one pass at one instant.
-export const deriveTrust = (t: ITrustResponse, nowMs: number = Date.now()): IDerivedTrust => {
+// Derive every health-related field for one trust, in one pass at one instant. `flNets` is GET /fl/status, for the
+// fl-client rows; without it they read unknown and change nothing.
+export const deriveTrust = (
+    t: ITrustResponse,
+    nowMs: number = Date.now(),
+    flNets?: IFLStatus[] | null
+): IDerivedTrust => {
     const services = deriveServices(t, nowMs);
+    const flClients = flClientRows(t, flNets);
+    const failing = failingFromServices(services);
+    const state = withFLClients(stateFromServices(services), flClients);
 
     return {
         ...t,
-        _state: stateFromServices(services),
+        _state: state,
         _services: services,
-        _failing: failingFromServices(services)
+        // trust-api down collapses the caption to that alone; otherwise the down fl-clients join it.
+        _failing: state === "offline"
+            ? failing
+            : [
+                ...failing,
+                ...flClients.filter(r => r.status === "down").map(r => ({
+                    text: `${flClientLabel(r)} down`,
+                    status: "down" as const
+                }))
+            ],
+        _flClients: flClients
     };
 };
+
+// The Jobs column (FLIP#1739): a trust's in-progress and queued FL jobs, one line each, zeros left out.
+export const jobLines = (t: ITrustResponse): string[] => [
+    ...(t.jobs_in_progress ? [`${t.jobs_in_progress} in progress`] : []),
+    ...(t.jobs_queued ? [`${t.jobs_queued} queued`] : [])
+];
+
+const JOB_MODE_LABELS = new Map([
+    ["process", "jobs run in the client container"],
+    ["pods", "a pod per job"]
+]);
+
+// How a trust runs an FL job, from its fl-client heartbeat entry. A mode this build does not know is shown as sent.
+export const jobModeLabel = (mode: string | null | undefined): string | null =>
+    mode ? JOB_MODE_LABELS.get(mode) ?? mode : null;
+
+// Per-service dot colours: Connection Status's Services column and My Trust's node cell (whole literal Tailwind
+// classes so the JIT compiler emits them). unknown = "no data", not a failure.
+export const SERVICE_DOT_CLASSES: Record<ServiceStatus, string> = {
+    healthy: "bg-emerald-600",
+    degraded: "bg-amber-500",
+    down: "bg-red-500",
+    unknown: "bg-gray-400"
+};
+
+export const FL_BACKEND_LABELS: Record<NonNullable<IFLStatus["fl_backend"]>, string> = {
+    nvflare: "NVIDIA FLARE",
+    flower: "Flower"
+};
+
+/** One fl-client row: the trust's client on one of the hub's nets, or the client alone with no FL status (FLIP#2182). */
+export interface IFLClientRow {
+    // The net, e.g. "net-1"; null for the single row shown before the FL status is known.
+    net: string | null;
+    backend: string | null;
+    status: ServiceStatus;
+}
+
+// The FL client has no health endpoint; each net's FL server reports the clients it sees (GET /fl/status, the data
+// the FL nets card's View details reads one net at a time). Every trust is expected on every net: its one kit slot
+// is provisioned on each, and the scheduler sends a job to whichever net is free with all the project's trusts. So
+// each of the hub's nets gets a row: Healthy while its server sees the client, Down when it does not (a dead client,
+// or none running there, either of which keeps the trust out of jobs on that net), and unknown when that net's
+// server did not answer. With no FL status at all, one row stands for the client, unknown.
+export const flClientRows = (
+    trust: Pick<ITrustResponse, "name" | "code" | "services">,
+    nets: IFLStatus[] | null | undefined
+): IFLClientRow[] => {
+    // No row until the trust reports an FL client in its heartbeat.
+    if (!trust.services?.["fl-client"]) return [];
+    if (!nets?.length) {
+        return [{
+            net: null,
+            backend: null,
+            status: "unknown"
+        }];
+    }
+
+    return nets.map(net => {
+        const client = net.clients.find(c => (trust.code && c.code ? c.code === trust.code : c.name === trust.name));
+        let status: ServiceStatus = "unknown";
+        if (net.online !== false) status = client?.online ? "healthy" : "down";
+
+        return {
+            net: net.name,
+            backend: net.fl_backend ? FL_BACKEND_LABELS[net.fl_backend] : null,
+            status
+        };
+    });
+};
+
+// "fl-client (net-1)", or "fl-client" for the row shown before the FL status is known.
+export const flClientLabel = (row: IFLClientRow): string => (row.net ? `fl-client (${row.net})` : "fl-client");
 
 // "6s ago"-style heartbeat age; "never" when absent or unparseable.
 export const heartbeatText = (iso: string | null, nowMs: number = Date.now()): string => {

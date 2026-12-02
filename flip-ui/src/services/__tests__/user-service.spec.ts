@@ -12,7 +12,8 @@
  */
 
 import { _http } from "@/services/api";
-import { getAccessRequests,
+import {     deleteUser,
+    getAccessRequests,
     getCurrentUser,
     getMfaStatus,
     getUserPermissions,
@@ -20,6 +21,7 @@ import { getAccessRequests,
     lookupProjectUser,
     registerUser,
     resetUserMfa,
+    resetUserPassword,
     revokeToken,
     submitAccessRequest,
     updateAccessRequestStatus,
@@ -76,6 +78,16 @@ describe("user-service", () => {
             vi.mocked(_http.post).mockRejectedValue(new Error("403 Forbidden"));
 
             await expect(resetUserMfa("abc-123")).rejects.toThrow("403 Forbidden");
+        });
+    });
+
+    describe("resetUserPassword", () => {
+        it("POSTs to /users/{userId}/password/reset with no body", async () => {
+            vi.mocked(_http.post).mockResolvedValue({ data: undefined } as never);
+
+            await resetUserPassword("abc-123");
+
+            expect(_http.post).toHaveBeenCalledWith("/users/abc-123/password/reset");
         });
     });
 
@@ -241,6 +253,16 @@ describe("user-service", () => {
 
             expect(_http.put).toHaveBeenCalledWith("/users/u-1", { disabled: true });
             expect(result).toEqual({ disabled: true });
+        });
+    });
+
+    describe("deleteUser", () => {
+        it("DELETEs /users/{userId}", async () => {
+            vi.mocked(_http.delete).mockResolvedValue({ data: {} } as never);
+
+            await deleteUser("u-1");
+
+            expect(_http.delete).toHaveBeenCalledWith("/users/u-1");
         });
     });
 

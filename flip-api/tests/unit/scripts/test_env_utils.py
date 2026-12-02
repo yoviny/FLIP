@@ -79,6 +79,35 @@ class TestWriteEnvFile:
 
         assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
+    def test_an_interrupted_write_leaves_the_old_file_whole_and_no_temp_file(self, tmp_path):
+        """A failure before the rename must not truncate the only copy of the credentials."""
+        target = tmp_path / ".env.test"
+        target.write_text("TRUST_API_KEY=old\n")
+
+        with patch("flip_api.scripts.env_utils.os.fsync", side_effect=OSError("disk full")):
+            try:
+                write_env_file(target, ["TRUST_API_KEY=new"])
+            except OSError:
+                pass
+            else:
+                raise AssertionError("the write error was swallowed")
+
+        assert target.read_text() == "TRUST_API_KEY=old\n"
+        assert sorted(p.name for p in tmp_path.iterdir()) == [".env.test"]
+
+    def test_a_symlinked_file_is_written_through_and_stays_a_link(self, tmp_path):
+        real = tmp_path / "etc" / ".env.test"
+        real.parent.mkdir()
+        real.write_text("OLD=1\n")
+        link = tmp_path / ".env.test"
+        link.symlink_to(real)
+
+        write_env_file(link, ["NEW=1"])
+
+        assert link.is_symlink()
+        assert real.read_text() == "NEW=1\n"
+        assert stat.S_IMODE(real.stat().st_mode) == 0o600
+
 
 def _normalised_body(source: str, func_name: str, renames: dict[str, str]) -> str:
     """Return a function's body as canonical source, ignoring its docstring, comments and local names.
@@ -108,7 +137,7 @@ def _normalised_body(source: str, func_name: str, renames: dict[str, str]) -> st
 
 
 def test_write_env_file_stays_in_lockstep_with_trust_kit_lib_write_secure():
-    """``write_env_file`` and ``scripts/trust_kit_lib.write_secure`` must stay byte-equivalent.
+    """``write_env_file`` and ``trust/deploy/scripts/trust_kit_lib.write_secure`` must stay byte-equivalent.
 
     Both docstrings declare the two to be the same routine, and both write live credentials, but
     nothing enforced it — the pair had already drifted twice (one caught the empty-list case, the
@@ -123,7 +152,7 @@ def test_write_env_file_stays_in_lockstep_with_trust_kit_lib_write_secure():
         repo_root = repo_root.parent
     assert repo_root.name, "Could not locate FLIP repo root from test file"
 
-    lib_path = repo_root / "scripts" / "trust_kit_lib.py"
+    lib_path = repo_root / "trust" / "deploy" / "scripts" / "trust_kit_lib.py"
     theirs = _normalised_body(lib_path.read_text(), "write_secure", {"target": "path", "handle": "env_file"})
     ours = _normalised_body(inspect.getsource(env_utils), "write_env_file", {})
 

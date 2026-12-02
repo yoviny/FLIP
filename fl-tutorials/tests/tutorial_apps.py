@@ -16,9 +16,13 @@ into a job and imported flat, so nothing here is importable by dotted name. Each
 from its file path under a unique module name, which also keeps the three same-named
 ``data_utils`` modules from colliding in ``sys.modules``.
 
-**Scope.** Only apps that read 2-D DICOM through MONAI's ``LoadImaged`` belong here. The spleen and
-latent-diffusion tutorials load 3-D NIfTI through ``Orientationd``/``Spacingd``, where the
-axis-order correction these tests pin would be actively wrong — they are deliberately absent.
+**Scope.** Only apps that read 2-D DICOM through MONAI's ``LoadImaged`` belong here. The spleen
+tutorials, and the two ``brain_mri_ldm_*`` tutorials since they were
+retargeted onto the 3-D brain-MRI cohort, load NIfTI through ``Orientationd``/``Spacingd``, where the
+axis-order correction these tests pin would be actively wrong — they are deliberately absent. Those
+chains take their axis order from the image's own affine, which is the guarantee a DICOM pixel array
+cannot give. ``xray_diffusion`` stays registered: it is still the 2-D chest-X-ray tutorial, reading
+``xray_classification``'s chain through a copy, so the same orientation guarantees must hold for it.
 """
 
 from __future__ import annotations
@@ -80,8 +84,8 @@ _NON_RESAMPLING_TRANSFORMS: tuple[type, ...] = (
 
 
 @contextlib.contextmanager
-def flower_client_app(tutorial_dir: Path) -> Iterator[ModuleType]:
-    """Import a Flower tutorial's ``app.client_app`` under the ``app`` package name it ships as.
+def app_package(tutorial_dir: Path) -> Iterator[None]:
+    """Make a Flower tutorial's code importable under the ``app`` package name it ships as.
 
     Every Flower tutorial ships its code as a package called ``app``, so whichever one is imported first
     would otherwise be served to the next test; this displaces any cached ``app*`` modules while the
@@ -92,13 +96,20 @@ def flower_client_app(tutorial_dir: Path) -> Iterator[ModuleType]:
         del sys.modules[name]
     sys.path.insert(0, str(tutorial_dir))
     try:
-        yield importlib.import_module("app.client_app")
+        yield
     finally:
         for name in [name for name in sys.modules if name == "app" or name.startswith("app.")]:
             del sys.modules[name]
         sys.modules.update(displaced)
         with contextlib.suppress(ValueError):
             sys.path.remove(str(tutorial_dir))
+
+
+@contextlib.contextmanager
+def flower_client_app(tutorial_dir: Path) -> Iterator[ModuleType]:
+    """Import a Flower tutorial's ``app.client_app`` inside :func:`app_package`."""
+    with app_package(tutorial_dir):
+        yield importlib.import_module("app.client_app")
 
 
 def simulated_site_context(partition_id: int, num_partitions: int = 2) -> SimpleNamespace:
@@ -200,6 +211,11 @@ DICOM_APPS: tuple[TutorialApp, ...] = (
         app_id="flower_xray_classification",
         backend="flower",
         module_path="flower/image_classification/xray_classification/app/transforms.py",
+    ),
+    TutorialApp(
+        app_id="nvflare_diffusion_model",
+        backend="nvflare",
+        module_path="nvflare/image_generation/xray_diffusion/app_files/transforms.py",
     ),
 )
 

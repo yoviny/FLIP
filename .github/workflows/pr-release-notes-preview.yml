@@ -45,7 +45,9 @@ jobs:
           # PyPI as `flip` and is versioned independently of the platform, so it describes a
           # different artefact than the one being released.
           VERSION=$(grep -m1 '^version' pyproject.toml | sed 's/version = "\(.*\)"/\1/')
-          PREV_TAG=$(git tag --list 'v*.*.*' | sort -V | tail -n1)
+          # Stable releases only: release candidates and staging candidates (vX.Y.Z-dev.N, FLIP#2173)
+          # sort above the release they precede.
+          PREV_TAG=$(git tag --list 'v*.*.*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)
 
           if [[ -z "$VERSION" ]]; then
             echo "ERROR: Could not extract version from the root pyproject.toml."
@@ -55,7 +57,6 @@ jobs:
           echo "version=${VERSION}"           >> "$GITHUB_OUTPUT"
           echo "tag=v${VERSION}"              >> "$GITHUB_OUTPUT"
           echo "prev_tag=${PREV_TAG}"         >> "$GITHUB_OUTPUT"
-          echo "head_sha=${{ github.event.pull_request.head.sha }}" >> "$GITHUB_OUTPUT"
 
       - name: Post or update release notes preview comment
         uses: actions/github-script@v8
@@ -63,7 +64,7 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
           TAG: ${{ steps.meta.outputs.tag }}
           PREV_TAG: ${{ steps.meta.outputs.prev_tag }}
-          HEAD_SHA: ${{ steps.meta.outputs.head_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |

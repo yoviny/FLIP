@@ -42,11 +42,8 @@ ENV_VAR_MAP = {
     "ENV": ("environment", False),
     "FL_BACKEND": ("flBackend", False),
     "UPLOADED_FEDERATED_DATA_BUCKET": ("uploadedFederatedDataBucket", False),
-    # No S3 kit fetch: the chart mounts an already-provisioned kit from the node
-    # (flClient.kitHostPath). A trust holds no FLIP AWS credentials. Falls back to
-    # DEFAULT_KIT_HOST_PATH when the kit omits it — see build_values.
-    "FL_KIT_DIR": ("flClient.kitHostPath", False),
-    "AICENTRE_BUCKET_NAME": ("omopDb.vocabLoad.s3Bucket", False),
+    # FL_KIT_DIR is not mapped: build_values always renders flClient.kitHostPath (kit_host_path).
+    "OMOP_VOCAB_DIR": ("omopDb.vocabLoad.hostPath", False),
     "TRUST_DATA_VERSION": ("trustData.version", False),
     # The release this site runs (FLIP#1204): the kit's Hub-shared DOCKER_TAG is the one
     # pin every FLIP-built image follows (templates/_helpers.tpl flip-trust.imageTag).
@@ -63,7 +60,7 @@ ENV_VAR_MAP = {
 # when it names an immutable, pullable image — a release (vX.Y.Z) or a CI sha- tag. A dev
 # kit's `dev` (a locally built tag) or the floating `stag` would otherwise pin a kind
 # deployment to an image the registry never serves, so those leave the client on the
-# release pin / the chart's own tag. Same shape as scripts/site_upgrade.py's is_image_tag.
+# release pin / the chart's own tag. Same shape as trust/deploy/scripts/site_upgrade.py's is_image_tag.
 IMMUTABLE_IMAGE_TAG = re.compile(r"^(?:v\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.-]+)?|sha-[0-9a-f]{7})$")
 
 
@@ -73,12 +70,23 @@ def fl_client_pin(env: dict) -> str:
     return tag if IMMUTABLE_IMAGE_TAG.match(tag) else ""
 
 
-# Where the operator placed this trust's kit ON THE NODE when the kit file does not say.
-# The canonical FLIP kit path: every shipped kit sets FL_KIT_DIR to it, the Ansible
-# EC2/on-prem plays stage to it, and the chart Makefile's stage-kit KIT_DEST defaults to it.
-# Same fallback as sync_k8s_kit.render_override, so both generators of a Helm override
-# agree on what a kit file without FL_KIT_DIR means.
+# The canonical FLIP kit path on the node: every shipped kit sets FL_KIT_DIR to it, the Ansible
+# EC2/on-prem plays stage to it, and the chart Makefile's stage-kit falls back to it for a kit that sets
+# neither FLIP_DATA_ROOT nor FL_KIT_DIR.
 DEFAULT_KIT_HOST_PATH = "/opt/flip/fl-kit"
+
+
+def kit_host_path(env: dict[str, str]) -> str:
+    """flClient.kitHostPath for this kit, where the chart Makefile's stage-kit puts the kit and its deploys mount it.
+
+    fl-kit/ under the kit's FLIP_DATA_ROOT (FLIP#2113), over FL_KIT_DIR, which every kit made from
+    trust/.env.example sets. Without a root, FL_KIT_DIR, else DEFAULT_KIT_HOST_PATH. The Makefile's KIT_PATH reads
+    the kit the same way (FLIP#2042), and both generators of a Helm override (this script and
+    sync_k8s_kit.render_override) call this, so all three agree.
+    """
+    root = env.get("FLIP_DATA_ROOT", "").strip().rstrip("/")
+    return f"{root}/fl-kit" if root else (env.get("FL_KIT_DIR", "").strip() or DEFAULT_KIT_HOST_PATH)
+
 
 # The chart's credential slots, as (env var name, Secret key name) pairs. Both
 # sides are identifiers; no value appears here, which is why the entries
@@ -104,6 +112,7 @@ CHART_KEY_SLOTS = (
     ("OMOP_POSTGRES_PASSWORD", "omop-postgres-password"),  # pragma: allowlist secret
     ("DATA_ACCESS_POSTGRES_PASSWORD", "data-access-postgres-password"),  # pragma: allowlist secret
     ("ORTHANC_REGISTERED_USERS", "orthanc-registered-users"),
+    ("XNAT_ADMIN_INITIAL_PASSWORD", "xnat-admin-initial-password"),  # pragma: allowlist secret
     ("XNAT_ADMIN_PASSWORD", "xnat-admin-password"),  # pragma: allowlist secret
     ("XNAT_SERVICE_USER", "xnat-service-user"),
     ("XNAT_SERVICE_PASSWORD", "xnat-service-password"),  # pragma: allowlist secret
@@ -153,12 +162,8 @@ def build_values(env: dict[str, str]) -> tuple[dict[str, Any], dict[str, str]]:
             val = val.lower().replace(" ", "")
         deep_set(overrides, yaml_path, val)
 
-    # flClient.kitHostPath is `required` by the chart, so dropping it like any other
-    # absent value would only move the failure to render time. A kit missing or
-    # blanking FL_KIT_DIR still renders the canonical path — the one the default
-    # `make stage-kit` actually wrote to — exactly as sync_k8s_kit.render_override does.
-    if not env.get("FL_KIT_DIR", "").strip():
-        deep_set(overrides, "flClient.kitHostPath", DEFAULT_KIT_HOST_PATH)
+    # flClient.kitHostPath is `required` by the chart, so it is always rendered, never dropped like an absent value.
+    deep_set(overrides, "flClient.kitHostPath", kit_host_path(env))
     if fl_client_pin(env):
         deep_set(overrides, "flClient.image.pin", fl_client_pin(env))
 
@@ -168,7 +173,7 @@ def build_values(env: dict[str, str]) -> tuple[dict[str, Any], dict[str, str]]:
             continue
         secrets[secret_key] = env[env_var]
     # A kit carries Orthanc's one user as ORTHANC_USERNAME/ORTHANC_PASSWORD; Compose builds the
-    # same map from them (trust/deploy/compose_trust.*.yml).
+    # same map from them (trust/deploy/compose/compose_trust.*.yml).
     user, password = env.get("ORTHANC_USERNAME"), env.get("ORTHANC_PASSWORD")
     if "orthanc-registered-users" not in secrets and user and password:
         secrets["orthanc-registered-users"] = json.dumps({user: password})

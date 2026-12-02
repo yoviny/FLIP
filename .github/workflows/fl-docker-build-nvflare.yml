@@ -61,7 +61,7 @@ jobs:
         run: |
           # Immutable short-SHA tag (FLIP#751): the server/api images are consumed by
           # `make deploy-centralhub`; the base/client tags are pushed uniformly. Length 7
-          # must match the tag resolution in deploy/providers/AWS/Makefile.
+          # must match the tag resolution in deploy/aws/Makefile.
           # Persisted to GITHUB_ENV so the per-image build/push/cleanup steps see it.
           SHORT_SHA="$(echo "${{ github.sha }}" | cut -c1-7)"
           [[ -n "$SHORT_SHA" ]] || { echo "::error::empty commit SHA — cannot compute the sha-<short7> tag"; exit 1; }
@@ -170,6 +170,24 @@ jobs:
 
           echo "✅ Built FL Server."
 
+      # Gate before the push: nothing Python imports may be writable by the user the FL processes
+      # run as. Checked on the built image, as the image's own user and as an arbitrary kit FLIP_UID
+      # (FLIP#1731). This is what fails if an editable install, or a chown, comes back.
+      - name: Verify the import path is read-only (FL Server)
+        run: |
+          for uid in 1000 1234; do
+            # `find` exits non-zero on a sys.path entry that does not exist (the stdlib's
+            # python3XX.zip), so both calls are
+            # guarded and the answer is the paths printed, not the status.
+            out=$(docker run --rm --user "${uid}:${uid}" --entrypoint sh "$REGISTRY/$ORG/$SERVER_IMAGE:${{ github.sha }}" -c '
+              paths=$(python -c "import os, sys; print(*[p for p in sys.path if p and os.path.exists(p)])")
+              { find $paths -writable -print -quit 2>/dev/null || true
+                find /opt/flip -maxdepth 1 -writable -print -quit 2>/dev/null || true
+              }')
+            test -z "$out" || { echo "writable by the runtime user (${uid}): $out"; exit 1; }
+          done
+          echo "✅ FL Server import path is read-only to the runtime uid."
+
       - name: Push FL Server Image
         env:
           TAGS: ${{ steps.tags.outputs.server_tags }}
@@ -181,16 +199,14 @@ jobs:
           echo "✅ Pushed FL Server."
 
       - name: Cleanup after FL Server
+        env:
+          TAGS: ${{ steps.tags.outputs.server_tags }}
         run: |
-          docker rmi $REGISTRY/$ORG/$SERVER_IMAGE:${{ github.sha }} || true
-          docker rmi $REGISTRY/$ORG/$SERVER_IMAGE:sha-$SHORT_SHA || true
-          if [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
-            docker rmi $REGISTRY/$ORG/$SERVER_IMAGE:prod || true
-          elif [[ "${{ github.ref }}" == "refs/heads/develop" ]]; then
-            docker rmi $REGISTRY/$ORG/$SERVER_IMAGE:stag || true
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            docker rmi $REGISTRY/$ORG/$SERVER_IMAGE:${GITHUB_REF_NAME} || true
-          fi
+          # The two build tags plus every pushed tag (:prod/:stag, or :v<X.Y.Z> on a release run).
+          img="$REGISTRY/$ORG/$SERVER_IMAGE"
+          for tag in $(printf '%s\n' "$img:${{ github.sha }}" "$img:sha-$SHORT_SHA" ${TAGS//,/ } | sort -u); do
+            docker rmi "$tag" || true
+          done
           docker system prune -f
           echo "Disk space after FL Server cleanup:"
           df -h
@@ -208,6 +224,22 @@ jobs:
 
           echo "✅ Built FL Client."
 
+      # Same gate as the FL Server step above. The client is where job code actually runs.
+      - name: Verify the import path is read-only (FL Client)
+        run: |
+          for uid in 1000 1234; do
+            # `find` exits non-zero on a sys.path entry that does not exist (the stdlib's
+            # python3XX.zip), so both calls are
+            # guarded and the answer is the paths printed, not the status.
+            out=$(docker run --rm --user "${uid}:${uid}" --entrypoint sh "$REGISTRY/$ORG/$CLIENT_IMAGE:${{ github.sha }}" -c '
+              paths=$(python -c "import os, sys; print(*[p for p in sys.path if p and os.path.exists(p)])")
+              { find $paths -writable -print -quit 2>/dev/null || true
+                find /opt/flip -maxdepth 1 -writable -print -quit 2>/dev/null || true
+              }')
+            test -z "$out" || { echo "writable by the runtime user (${uid}): $out"; exit 1; }
+          done
+          echo "✅ FL Client import path is read-only to the runtime uid."
+
       - name: Push FL Client Image
         env:
           TAGS: ${{ steps.tags.outputs.client_tags }}
@@ -219,16 +251,14 @@ jobs:
           echo "✅ Pushed FL Client."
 
       - name: Cleanup after FL Client
+        env:
+          TAGS: ${{ steps.tags.outputs.client_tags }}
         run: |
-          docker rmi $REGISTRY/$ORG/$CLIENT_IMAGE:${{ github.sha }} || true
-          docker rmi $REGISTRY/$ORG/$CLIENT_IMAGE:sha-$SHORT_SHA || true
-          if [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
-            docker rmi $REGISTRY/$ORG/$CLIENT_IMAGE:prod || true
-          elif [[ "${{ github.ref }}" == "refs/heads/develop" ]]; then
-            docker rmi $REGISTRY/$ORG/$CLIENT_IMAGE:stag || true
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            docker rmi $REGISTRY/$ORG/$CLIENT_IMAGE:${GITHUB_REF_NAME} || true
-          fi
+          # The two build tags plus every pushed tag (:prod/:stag, or :v<X.Y.Z> on a release run).
+          img="$REGISTRY/$ORG/$CLIENT_IMAGE"
+          for tag in $(printf '%s\n' "$img:${{ github.sha }}" "$img:sha-$SHORT_SHA" ${TAGS//,/ } | sort -u); do
+            docker rmi "$tag" || true
+          done
           docker system prune -f
           echo "Disk space after FL Client cleanup:"
           df -h
@@ -260,16 +290,14 @@ jobs:
           echo "✅ Pushed FL API."
 
       - name: Final cleanup
+        env:
+          TAGS: ${{ steps.tags.outputs.api_tags }}
         run: |
-          docker rmi $REGISTRY/$ORG/$API_IMAGE:${{ github.sha }} || true
-          docker rmi $REGISTRY/$ORG/$API_IMAGE:sha-$SHORT_SHA || true
-          if [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
-            docker rmi $REGISTRY/$ORG/$API_IMAGE:prod || true
-          elif [[ "${{ github.ref }}" == "refs/heads/develop" ]]; then
-            docker rmi $REGISTRY/$ORG/$API_IMAGE:stag || true
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            docker rmi $REGISTRY/$ORG/$API_IMAGE:${GITHUB_REF_NAME} || true
-          fi
+          # The two build tags plus every pushed tag (:prod/:stag, or :v<X.Y.Z> on a release run).
+          img="$REGISTRY/$ORG/$API_IMAGE"
+          for tag in $(printf '%s\n' "$img:${{ github.sha }}" "$img:sha-$SHORT_SHA" ${TAGS//,/ } | sort -u); do
+            docker rmi "$tag" || true
+          done
           # Clean up the base image
           docker rmi $REGISTRY/$ORG/$BASE_IMAGE:${{ github.sha }} || true
           docker system prune -af

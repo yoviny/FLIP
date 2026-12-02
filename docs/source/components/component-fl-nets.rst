@@ -65,8 +65,13 @@ Hub API and the FL API are not on it, and an FL client has no hub URL or hub cre
 **outbound** to the server, over TLS:
 
 - **FLARE** uses mutual TLS with the per-participant certificates in the provisioned kits.
-- **Flower** checks the SuperLink's certificate, and each SuperNode authenticates with its own key pair. A
-  one-shot job registers the SuperNodes' public keys with the SuperLink when the net starts.
+- **Flower** checks the SuperLink's certificate, and each SuperNode authenticates with its own key pair. The
+  SuperLink runs under a FLIP *supervisor* that registers the SuperNodes' public keys each time the FL API asks
+  it to start a new SuperLink lifetime (see *Which clients train* below).
+  Trusts reach the SuperLink only through a *fleet proxy* that passes the SuperNodes' own API and nothing
+  else: the SuperLink's run control is unauthenticated in open-source Flower, so it is never exposed to a Trust.
+  The ServerApp (the researcher's server-side code) runs in its own container for each run and reaches the
+  SuperLink only through a *runtime proxy* that passes the routes a ServerApp needs and nothing else.
 
 .. warning::
 
@@ -94,10 +99,14 @@ How a job reaches a net
 Starting training on a model creates a **job** in the hub's queue. On each scheduler tick the Central Hub API:
 
 #. frees any net whose job has finished or been deleted;
-#. stops here if **deployment mode** is on (see below);
-#. locks one ``AVAILABLE`` net and marks it ``BUSY``;
-#. takes the oldest ``QUEUED`` job and marks it ``IN_PROGRESS``, retiring any job whose Trusts are no longer
-   approved for the model; if the queue is empty, it releases the net again;
+#. stops here if **deployment mode** is on (see `Deployment mode (quiescing the nets)`_);
+#. locks one ``AVAILABLE`` net whose FL API answers and marks it ``BUSY``. While a job is waiting, a net whose FL
+   API does not answer, as while it starts or restarts (a hub deploy, a staging start, ECS replacing the task), is
+   released for this tick and the next ``AVAILABLE`` net is tried; queued jobs wait, and nothing fails. On a Flower
+   net the FL API is also asked whether its SuperLink is running. An outage that lasts 10 minutes while jobs wait is
+   logged once as an error on the hub, since those jobs wait without one;
+#. takes the oldest ``QUEUED`` job and marks it ``IN_PROGRESS``. Any job whose Trusts are no longer approved
+   for the model is retired instead. If the queue is empty, it releases the net again;
 #. bundles the app from the platform's template for the job type and the researcher's uploaded files (see
    :doc:`component-fl-jobs`), uploads it to that net's FL API and submits it.
 
@@ -107,24 +116,41 @@ is bundled: **the deployment chooses the backend, not the model**.
 
 Any problem with the app itself (an unknown job type, a missing required file, invalid settings) is found while
 bundling or submitting. The model is then set to ``ERROR`` with the reason in its log, and the net is freed.
+An FL API that stops answering between the check above and the upload or submission is not such a problem: a
+request that cannot connect never reached it, so the job goes back to the head of the queue, the net is freed, the
+model is left as it is, and the next tick tries again.
 
 **Which clients train** differs by backend:
 
-- **FLARE** trains on exactly the Trusts selected for the run, and every one of them is mandatory. Before
-  submitting, the hub checks that all of them are connected; if one is not, the model fails straight away with
-  *Clients unavailable* and the Trust's slot name.
-- **Flower** waits until at least as many SuperNodes are connected as Trusts were selected, then trains on
-  **every SuperNode connected to the net**, selected or not. The hub only logs a warning about a selected Trust
-  that is not connected.
+- **FLARE** trains on exactly the Trusts selected for the run, and every one of them is mandatory. FLARE's
+  scheduler holds the job until all of them are connected. It retries for about 40 minutes, and then the job ends
+  and the model is set to ``ERROR``. While no client at all is connected to the net, FLARE does not try, so the hub
+  fails the job itself once it has waited ``FL_JOB_START_TIMEOUT_MINUTES``.
+- **Flower** trains on exactly the Trusts selected for the run. Each run gets a fresh SuperLink lifetime: the FL
+  API asks the SuperLink's supervisor to restart it, and the new lifetime holds only the selected Trusts'
+  SuperNode keys and exactly one run. Between runs the SuperLink is *idle*: every Trust's key is registered and
+  no run exists. The run starts once as many of the selected SuperNodes are connected as Trusts were selected:
+  the FL API sets the run's ``flip-min-clients`` quorum to the number of selected Trusts.
+  A SuperNode the SuperLink does not admit retries every couple of seconds instead of exiting, so a Trust joins
+  the next lifetime that includes it without being restarted. The net's *Connection* card shows a Trust that is
+  outside the current run as **Not in this run**. Each run's ServerApp runs in a container of its own. On the
+  AWS hub the FL API stops that container before each run's files are written and again when the run ends,
+  and starts a run only once every ServerApp container was started after the latest stop and any older one has
+  ended, so no ServerApp container serves two runs. On the Compose hub, which is for
+  development only, the container ends itself after its run, best effort.
+
+On both backends a selected Trust that is not connected when the job is submitted does not stop it: the model's
+log names the Trust and says what the backend does next.
 
 When a job dies without reporting
 ---------------------------------
 
 A job's server-side process reports the model's final status to the hub itself. If that process dies first (out
 of memory, killed, or lost in a server restart), the hub's **job watchdog** catches it. It compares each running
-job with its net's job list; a job the FL server has ended or no longer has, while the model is still running,
-is set to ``ERROR`` after several checks in a row. The model's log records what the FL server reported, and the
-net moves on to the next queued job. A job still being prepared after a timeout is treated the same way.
+job with its net's job list. A job the FL server has ended or no longer has, while the model is still running,
+is set to ``ERROR`` after ``FL_JOB_WATCHDOG_STRIKES`` checks in a row. The model's log records what the FL server
+reported, and the net moves on to the next queued job. A job still in preparation after
+``FL_JOB_PREPARE_TIMEOUT_MINUTES`` is treated the same way (both are listed under `Scheduler settings`_).
 
 An FL API the hub cannot reach fails nothing: the net shows as offline on the Connection Status page instead.
 
@@ -150,14 +176,21 @@ These are Central Hub API settings. All are in minutes except the strike count.
      - Consecutive failed checks before a job is set to ``ERROR``.
      - 3
    * - ``FL_JOB_PREPARE_TIMEOUT_MINUTES``
-     - How long a job may stay in preparation after pickup.
+     - How long a job may stay in preparation after pickup. A Flower job is given longer, on the defaults about 47
+       minutes plus 1.5 minutes per trust, and as much longer to start.
      - 30
+   * - ``FL_JOB_START_TIMEOUT_MINUTES``
+     - How long after pickup the FL server may hold a job unstarted.
+     - 60
 
 GPU requirements and FLARE's scheduler
 ========================================
 
+This section applies to FLARE. On Flower, a GPU request is recorded but not enforced: Flower's deployment
+runtime does not schedule jobs by GPU.
+
 On FLARE, a job states how many GPUs it needs at each Trust (``num_of_gpus`` in its ``meta.json``; see
-:ref:`fl-nvflare-meta-json`). The count comes from, first match wins:
+:ref:`fl-nvflare-meta-json`). The count is taken from the first of these that is set:
 
 #. an override the researcher sets when starting training;
 #. the job's own ``meta.json``;
@@ -185,10 +218,8 @@ either the Trust adds GPUs or the model goes to Trusts that have them.
    FLARE keeps retrying, but lists the job as pending, so the job watchdog does not catch it either. The model
    stays ``INITIATED`` and the net ``BUSY`` until someone clicks **Abort job**.
 
-**Abort job** also removes a job still waiting in the FL server's queue (FLARE marks it ``FINISHED:ABORTED``),
-so it cannot start later or report to the model once that model has been queued again.
-
-On Flower, a GPU request is recorded but not enforced: Flower's deployment runtime does not schedule jobs by GPU.
+**Abort job** also removes a job still waiting in the FL server's queue (FLARE marks it ``FINISHED:ABORTED``).
+The aborted job therefore cannot start later, or report into the model after the model is queued again.
 
 GPU on demand on Kubernetes (NVFLARE job pods)
 ==============================================
@@ -200,9 +231,14 @@ GPUs the job requests, so a Trust can put its GPUs on a node pool that scales fr
 only while a job trains.
 
 From the hub's side nothing changes: a job's GPU request reaches the site in its ``resource_spec``, and a
-site that cannot meet it holds the job in NVFLARE's queue, as on any other trust. The site declares how
+site that cannot meet it holds the job in FLARE's queue, as on any other Trust. The site declares how
 many GPUs it lends at once (``jobPods.maxGpus``). A job that arrives while the pool's node is still booting
 waits for it, up to ``jobPods.pendingTimeout``, and then trains as usual.
+
+Every NVFLARE job runs in its project's own NVFLARE *study*: the hub registers the study with the job's
+sites when it submits, and lists, aborts and watches the job through that study. A study is where NVFLARE lets
+a site decide what a job pod may mount, and a job-pod Trust uses it to give each job pod its own project's
+images and no other project's. A Trust that runs jobs inside the FL client ignores the study.
 
 Set-up, prerequisites and trade-offs (cold start, the images volume, NetworkPolicy) are in the chart's
 README, under "NVFLARE job pods". Flower Trusts are not covered.

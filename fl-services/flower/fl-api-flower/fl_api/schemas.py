@@ -23,11 +23,9 @@ class HealthResponse(BaseModel):
     version: str
 
 
-class FlowerCommandResponse(BaseModel):
+class FlowerSubmitRunCommandResponse(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-
-class FlowerSubmitRunCommandResponse(FlowerCommandResponse):
     run_id: str = Field(alias="run-id")
 
 
@@ -36,19 +34,14 @@ class ServerInfoModel(BaseModel):
 
 
 class ClientInfoModel(BaseModel):
+    """One trust's SuperNode on the net.
+
+    ``status`` is ``CONNECTED``, ``DISCONNECTED``, or ``NOT_IN_RUN``: during a run, a trust the run did not select,
+    whose key this lifetime's SuperLink does not hold (#2162).
+    """
+
     name: str
     status: str
-
-
-class ErrorResponse(BaseModel):
-    detail: str
-
-
-class NodeRegistrationRequest(BaseModel):
-    """Request body for SuperNode self-registration with the FL API."""
-
-    name: str
-    node_id: str
 
 
 # Sanity cap on a job's GPU count — the same contract as the FLARE fl-api's (FLIP#70).
@@ -77,6 +70,8 @@ class UploadAppRequest(BaseModel):
     bundle_urls: list[str]
     # The researcher's GPU override at submission, if any (FLIP#70). Recorded, not enforced, on Flower.
     resources: JobResources | None = None
+    # The job's credential for its callbacks to the hub (utils/job_credential.py). None from a hub that mints none.
+    job_credential: str | None = Field(default=None, repr=False)
 
 
 class JobStatus(StrEnum):
@@ -111,6 +106,11 @@ _FLOWER_STATUS_MAP: dict[str, JobStatus] = {
     "finished:stopped": JobStatus.STOPPED,
     "stopped": JobStatus.STOPPED,
 }
+
+
+def is_known_status(native_status: str) -> bool:
+    """Whether ``normalize_status`` maps a Flower native run status, rather than taking it for ``FAILED``."""
+    return native_status.strip().lower() in _FLOWER_STATUS_MAP
 
 
 def normalize_status(native_status: str) -> JobStatus:

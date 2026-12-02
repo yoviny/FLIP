@@ -11,8 +11,8 @@
     limitations under the License.
 -->
 
-<!-- One trust's identity, health banner and per-container status (FLIP#901), shared by the Connection Status
-     drawer and the My Trust page (FLIP#1258). The host supplies the title element (the drawer's DialogTitle) and
+<!-- One trust's identity, health banner and per-service status (FLIP#901), the side panel Connection Status and My
+     Trust both open (FLIP#1258, FLIP#2182). The trust kit lives on My Trust's settings panel. The host supplies the title element (the drawer's DialogTitle) and
      any header actions (the drawer's close button) through slots. -->
 <template>
     <div data-test="trust-detail-card" class="flex flex-col min-h-0">
@@ -20,15 +20,15 @@
         <div class="px-[22px] pt-[22px] pb-[18px] border-b border-gray-200 dark:border-dark-border">
             <div class="flex items-start justify-between gap-3">
                 <div class="min-w-0">
-                    <p class="text-[11px] font-mono uppercase tracking-widest text-gray-500 dark:text-gray-300">
+                    <p class="text-xs text-gray-500 dark:text-gray-300">
                         Trust detail
                     </p>
                     <slot name="title" :trust-name="trust.name">
-                        <h2 class="font-heading font-semibold text-[19px] mt-1 text-gray-900 dark:text-gray-100 truncate">
+                        <h2 class="font-semibold text-[19px] mt-1 text-gray-900 dark:text-gray-100 truncate">
                             {{ trust.name }}
                         </h2>
                     </slot>
-                    <p class="font-mono text-xs text-gray-600 dark:text-gray-300 mt-0.5 truncate">
+                    <p class="text-note text-gray-600 dark:text-gray-300 mt-0.5 truncate">
                         {{ codeAndRegion }}
                     </p>
                 </div>
@@ -43,7 +43,7 @@
                 </span>
                 <span
                     data-test="drawer-heartbeat"
-                    class="font-mono text-xs"
+                    class="text-xs tabular-nums"
                     :class="state === 'offline'
                         ? 'text-red-600 dark:text-red-400'
                         : 'text-gray-600 dark:text-gray-300'"
@@ -57,7 +57,7 @@
         <div v-if="state !== 'online'" class="px-[14px] pt-[14px]">
             <div
                 data-test="drawer-banner"
-                class="flex items-start gap-2 rounded-lg border px-3 py-2.5 text-[12.5px] font-semibold"
+                class="flex items-start gap-2 rounded-lg border px-3 py-2.5 text-note font-semibold"
                 :class="state === 'offline'
                     ? 'bg-red-500/[0.08] border-red-500/25 text-red-800 dark:text-red-300'
                     : 'bg-amber-500/10 border-amber-500/30 text-amber-800 dark:text-amber-300'"
@@ -67,10 +67,10 @@
             </div>
         </div>
 
-        <!-- Container list -->
+        <!-- Service list -->
         <div class="flex-1 overflow-y-auto px-[22px] pb-[22px] pt-2">
-            <p class="text-[11px] font-mono uppercase tracking-widest text-gray-500 dark:text-gray-300 pt-4 pb-1">
-                Containers · {{ services.length }}
+            <p class="text-xs text-gray-500 dark:text-gray-300 pt-4 pb-1">
+                Services · {{ services.length + (flClient ? flRows.length : 0) }}
             </p>
             <div
                 v-for="svc in services"
@@ -86,26 +86,26 @@
                 />
                 <div class="flex-1 min-w-0">
                     <div class="flex items-center justify-between gap-2">
-                        <span class="font-mono text-[13px] font-semibold text-gray-900 dark:text-gray-100 truncate">
+                        <span class="font-mono text-note font-semibold text-gray-900 dark:text-gray-100 truncate">
                             {{ svc.label }}
                         </span>
                         <span
                             data-test="container-chip"
-                            class="shrink-0 px-2 py-0.5 rounded-full text-[11px] font-bold whitespace-nowrap"
+                            class="shrink-0 px-2 py-0.5 rounded-full text-xs font-bold whitespace-nowrap"
                             :class="CHIP_CLASSES[svc.status]"
                         >
                             {{ CHIP_LABELS[svc.status] }}
                         </span>
                     </div>
-                    <p class="text-[11.5px] text-gray-600 dark:text-gray-300 mt-0.5">
+                    <p class="text-note text-gray-600 dark:text-gray-300 mt-0.5">
                         {{ svc.role }}
                     </p>
-                    <p data-test="container-meta" class="font-mono text-[11px] text-gray-500 dark:text-gray-300 mt-1.5">
+                    <p data-test="container-meta" class="font-mono text-xs text-gray-500 dark:text-gray-300 mt-1.5">
                         <span>{{ svc.version ?? "—" }}</span>
                         <span
                             v-if="driftsFromHub(svc)"
                             data-test="version-drift"
-                            class="ml-1.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold whitespace-nowrap bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-200"
+                            class="ml-1.5 px-1.5 py-0.5 rounded-full text-xs font-bold whitespace-nowrap bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-200"
                             :title="`This container runs ${svc.version}; the hub runs ${hubVersion}. Move the site with: make upgrade-onprem-trust KIT=<CODE>`"
                         >≠ hub {{ hubVersion }}</span>
                         <span class="mx-2 text-gray-300 dark:text-gray-600">·</span>
@@ -116,6 +116,43 @@
                     </p>
                 </div>
             </div>
+            <!-- One row per net the trust's FL client is on (flClientRows). The heartbeat carries the client's tag
+                 and job mode; its health is what each net's FL server sees, since the client has no health
+                 endpoint trust-api could probe. -->
+            <template v-if="flClient">
+                <div
+                    v-for="row in flRows"
+                    :key="row.net ?? 'fl-client'"
+                    data-test="container-row"
+                    :data-service="row.net ? `fl-client-${row.net}` : 'fl-client'"
+                    class="flex items-start gap-3 py-[13px] border-t border-gray-200 dark:border-dark-border"
+                >
+                    <IconHub class="w-[22px] h-[22px] mt-0.5 shrink-0" :class="ICON_TINT[row.status]" />
+                    <div class="flex-1 min-w-0">
+                        <div class="flex items-center justify-between gap-2">
+                            <span
+                                data-test="fl-client-label"
+                                class="font-mono text-note font-semibold text-gray-900 dark:text-gray-100 truncate"
+                            >
+                                {{ flClientLabel(row) }}
+                            </span>
+                            <span
+                                data-test="container-chip"
+                                class="shrink-0 px-2 py-0.5 rounded-full text-xs font-bold whitespace-nowrap"
+                                :class="CHIP_CLASSES[row.status]"
+                            >
+                                {{ CHIP_LABELS[row.status] }}
+                            </span>
+                        </div>
+                        <p data-test="fl-client-role" class="text-note text-gray-600 dark:text-gray-300 mt-0.5">
+                            {{ [row.backend ?? "Federated learning client", jobMode].filter(Boolean).join(" · ") }}
+                        </p>
+                        <p data-test="container-meta" class="font-mono text-xs text-gray-500 dark:text-gray-300 mt-1.5">
+                            <span data-test="fl-client-version">{{ flClient.version ?? "—" }}</span>
+                        </p>
+                    </div>
+                </div>
+            </template>
         </div>
     </div>
 </template>
@@ -124,10 +161,11 @@
 import { computed, type FunctionalComponent } from "vue";
 
 import { isImageTag, ServiceStatus } from "@/services/trust-service";
-import { heartbeatText,
+import { flClientLabel,
+    heartbeatText,
     IDerivedService,
     IDerivedTrust,
-    isFailing,
+    jobModeLabel,
     PILL_CLASSES,
     ServiceKey,
     STATE_LABELS } from "@/utils/connection-health";
@@ -137,6 +175,7 @@ import { heartbeatText,
 // MDI's outline variants rather than leaving one flat icon in a duotone lineup.
 import IconCube from "~icons/mdi/cube-outline";
 import IconDatabase from "~icons/mdi/database-outline";
+import IconHub from "~icons/mdi/hub-outline";
 import IconLayers from "~icons/mdi/layers-outline";
 import IconPowerPlug from "~icons/mdi/power-plug-outline";
 import IconRadiology from "~icons/mdi/radiology-box-outline";
@@ -197,8 +236,15 @@ const bannerText = computed(() => {
     if (state.value === "offline") {
         return "Core trust-api is unreachable — no data can be collected from this Trust.";
     }
-    const affected = services.value.filter(isFailing).length;
+    // Failing services, down fl-clients included (deriveTrust).
+    const affected = props.trust._failing?.length ?? 0;
 
-    return `${affected} ${affected === 1 ? "container" : "containers"} affecting service.`;
+    return `${affected} ${affected === 1 ? "service" : "services"} affecting the Trust.`;
 });
+
+// The heartbeat's fl-client entry (FLIP#1739); absent until the trust reports one. Its rows, one per net, come
+// with the host's derivation, so the panel and the row it opened from agree (FLIP#2182).
+const flClient = computed(() => props.trust.services?.["fl-client"] ?? null);
+const flRows = computed(() => props.trust._flClients ?? []);
+const jobMode = computed(() => jobModeLabel(flClient.value?.job_mode));
 </script>

@@ -15,13 +15,13 @@
 KIT_ENV_FILE=../.env.GSTT.development.example
 ifneq ("$(wildcard $(KIT_ENV_FILE))","")
 include $(KIT_ENV_FILE)
-export $(shell sed 's/=.*//' $(KIT_ENV_FILE))
+export $(shell sed -n 's/^[[:space:]]*\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' $(KIT_ENV_FILE))
 endif
 
 service_name = imaging-api
 lint_command = uv run ruff check . --fix
 test_coverage_html_command = uv run pytest --tb=short --disable-warnings --cov=imaging_api/ --cov-report=html --cov-report=term-missing --cov-report=xml:coverage.xml
-docker_command = docker compose --project-directory .. -f ../deploy/compose_trust.development.yml
+docker_command = docker compose --project-directory .. -f ../deploy/compose/compose_trust.development.yml
 run_clean = run --rm --remove-orphans
 mypy_command = uv run mypy . --ignore-missing-imports
 

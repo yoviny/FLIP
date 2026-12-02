@@ -13,10 +13,12 @@
 # limitations under the License.
 #
 
-FROM flwr/base:${FLWR_VERSION:-1.38.0-py3.12-ubuntu24.04} AS base
+FROM flwr/base:${FLWR_VERSION:-1.43.0-py3.13-ubuntu24.04} AS base
 
 ARG LOCAL_DEV=false
 WORKDIR /app
+# flwr/base on its own: a conflict it ships fails this step, not the `pip check` after flip-utils' install.
+RUN python -m pip check
 
 # Install flip-utils from the IN-REPO source (build context = repo root). This
 # replaces two older mechanisms now that flip-utils lives in this monorepo:
@@ -36,31 +38,71 @@ WORKDIR /app
 # "/opt/flip-utils" }` resolves against this copy rather than a PyPI release
 # (#767), and fails without it.
 #
-# --extra-index-url points pip at PyTorch's CUDA-13.0 wheel index. Combined with
-# flip-utils' "torch>=2.13,<2.14" pin, pip picks torch 2.13.x+cu130.
+# --extra-index-url points pip at PyTorch's CUDA-13.2 wheel index, where the lock's
+# torch 2.15.x+cu132 lives.
 # COPY's default root ownership is deliberate: user-submitted apps execute in
 # this container as the same non-root `app` user that flwr/base runs as, so an
 # app-writable copy could be mutated by app code, poisoning anything that later
 # resolves the templates' pin against it. Root-owned, the tree is read-only to
-# `app` — enough for the pip install below and any `uv sync` of a template,
+# `app` — enough for the wheel build below and any `uv sync` of a template,
 # which only read it (flip-utils' hatchling backend builds in temp dirs, never
 # the source tree).
-COPY flip-utils/pyproject.toml flip-utils/README.md /opt/flip-utils/
+COPY flip-utils/pyproject.toml flip-utils/uv.lock flip-utils/README.md /opt/flip-utils/
 COPY flip-utils/docs/ /opt/flip-utils/docs/
 COPY flip-utils/flip/ /opt/flip-utils/flip/
-# flwr/base ships flwr==1.38.0, which pins cryptography>=46.0.7,<47.0.0 (GHSA-537c-gmf6-5ccf
-# needs >=48.0.1). This is a plain `pip install`, not a `uv sync`, so the
-# `[tool.uv] override-dependencies` escape hatch used in fl-api-flower/pyproject.toml
-# doesn't apply here — listing cryptography directly on the install line is the pip
-# equivalent, forcing the upgrade past flwr's declared ceiling. Safe for the same reason
-# recorded there: flwr only uses cryptography for TLS cert loading in secure aggregation,
-# a stable surface across majors.
-# pip does not apply flip-utils' UV constraints; carry its security floors here too: setuptools, and certifi
-# and uv (GHSA-6q48-6c7w-9gw2, GHSA-hq85-5cpj-mr62), which flwr/base ships and flwr pins below the uv fix.
-RUN python -m pip install -U --no-cache-dir "/opt/flip-utils[full]" "cryptography>=50.0.0" "setuptools>=84.1.0" \
-      "certifi>=2026.10.19" "uv>=0.13.4" \
-      --extra-index-url https://download.pytorch.org/whl/cu130
+# Dependencies come from flip-utils' uv.lock, hash-checked, as in the NVFLARE fl-base (#1801), so its
+# security floors reach this image through the lock. The `flower` extra, not `nvflare` (FLIP#1047): its flwr is
+# flwr/base's own version (test_flip_utils_lock_carries_the_fl_base_images_flwr pins the two), so pip keeps that
+# install and the lock pins flwr's dependencies; `pip check` fails the build if they no longer fit.
+# uv builds the flip-utils wheel, so hatchling comes within the 72h cooldown; pip would fetch the newest.
+#
+# The install runs as root and ends by handing the whole import path to root, read-only to everyone
+# else (FLIP#1573). flwr/base ships `/python/venv` owned by `app` and ends `USER app`, so an install
+# left as-is gives the ServerApp and the ClientApps write access to the environment they import:
+# app code could rewrite `flip`, `flwr` or `torch` in site-packages and every later run in that
+# container would import the rewritten copy. Since FLIP#1418 the image environment is the only
+# environment a run gets, so it has to survive the run.
+#
+# It is all one RUN on purpose. A `chown -R` in a later layer rewrites every file it touches into
+# that layer, which for this venv (torch + MONAI) added ~7 GB to an image every trust pulls; in the
+# layer that installs them there is nothing to duplicate.
+#
+# Both prefixes: `sys.prefix` is the venv, `sys.base_prefix` the interpreter whose stdlib it reuses —
+# together they cover every sys.path entry outside the app's own working dir.
+#
+# compileall runs while the tree is still writable, so no import needs to write bytecode afterwards
+# (an uncached import still works read-only, it just recompiles on every start). It tolerates
+# failures because site-packages legitimately carries .py files that do not compile under this
+# interpreter — vendored samples, py2 and non-UTF-8 fixtures; a real breakage surfaces in the
+# `pip check` above it and in fl-services/flower/scripts/check_image_env_readonly.py, which asserts
+# the flip and flwr trees are fully cached.
+#
+# `chmod -R go-w` only clears write bits, so exec bits on the venv's console scripts survive.
+#
+# HOME is /app for root too, so anything uv or pip caches lands root-owned in the app's own HOME:
+# `--no-cache` on both and the `rm -rf /app/.cache` below keep it out of the image, and keep the
+# final `chmod 1777 /app/.cache` (which runs as `app`) able to do its job.
+USER root
+RUN cd /opt/flip-utils \
+ && python -m uv export --frozen --no-cache --extra flower --extra full --no-dev --no-emit-project -o /tmp/flip-utils.txt \
+ && python -m pip install --no-cache-dir --require-hashes -r /tmp/flip-utils.txt \
+      --extra-index-url https://download.pytorch.org/whl/cu132 \
+ && python -m uv build --wheel --no-cache --out-dir /tmp/dist \
+ && python -m pip install --no-cache-dir --no-deps /tmp/dist/*.whl \
+ && python -m pip check \
+ && rm -rf /tmp/flip-utils.txt /tmp/dist /app/.cache \
+ && PREFIXES="$(python -c 'import sys; print(sys.prefix, sys.base_prefix)')" \
+ && { python -m compileall -q $PREFIXES || echo "compileall: some files did not compile (tolerated, see above)"; } \
+ && chown -R root:root $PREFIXES \
+ && chmod -R go-w $PREFIXES
+USER app
 
-# Copy register-supernode-keys.sh (used by the secure / central-hub topology to
-# register SuperNode public keys with the SuperLink).
-COPY --chown=app:app fl-services/flower/register-supernode-keys.sh /scripts/register-supernode-keys.sh
+# The SuperLink's and the ServerApp's supervisors (#2162). COPY's default root ownership is deliberate,
+# as for /opt/flip-utils above: root-owned so images built FROM this one, running as `app`, use the
+# supervisors as they are. The sources are 0644 in git and the directories COPY creates 0755; no RUN
+# chmod, since this build runs as `app`.
+COPY fl-services/flower/supervisors/*.py /opt/flip/supervisors/
+
+# HOME is /app (the flwr/base image's own). A kit's FLIP_UID (FLIP#1731) owns nothing here, so
+# the SuperNode's ~/.flwr and the caches under ~/.cache need /app writable by any uid, sticky.
+RUN mkdir -p /app/.cache && chmod 1777 /app /app/.cache

@@ -44,6 +44,25 @@ def step_block(text: str, name: str) -> str:
     return text[text.index(f"- name: {name}") :].split("- name:", 2)[1]
 
 
+def push_block(text: str) -> str:
+    """The body of the workflow's ``push:`` trigger."""
+    block = re.search(r"^  push:\n((?:    .*\n)+)", text, re.M)
+    assert block, "no push trigger"
+    return block[1]
+
+
+def push_paths(text: str) -> list[str]:
+    """The ``paths:`` filter of the workflow's ``push:`` trigger."""
+    paths = re.search(r"^    paths:\n((?:      - .*\n)+)", push_block(text), re.M)
+    assert paths, "the push trigger has no paths filter"
+    return [p.strip().strip("\"'") for p in re.findall(r"- (.*)", paths[1])]
+
+
+def covered(path: str, patterns: list[str]) -> bool:
+    """Whether a paths filter names ``path`` itself or a ``/**`` pattern holding all of it."""
+    return any(p == path or (p.endswith("/**") and f"{path}/".startswith(p[:-2])) for p in patterns)
+
+
 # `push:` block carrying a `tags:` list (flow or block style) whose entry is the platform
 # release glob. The flip-utils train tags `flip-utils-v*` and must NOT trigger image builds,
 # so the glob is asserted exactly rather than loosely.
@@ -51,6 +70,11 @@ _GLOB = r"['\"]v\*\.\*\.\*['\"]"
 TAG_TRIGGER = re.compile(
     r"\n {2}push:\s*\n(?:[^\n]*\n)*? {4}tags:\s*(?:\[\s*" + _GLOB + r"\s*\]|\n\s+- " + _GLOB + r")"
 )
+
+
+# Built at a release only by release.yml's dispatch: a hand-pushed tag (a release or staging candidate)
+# skips them. MONAI Label is ~10 GB and no staging trust runs it (FLIP#2180).
+RELEASE_DISPATCH_ONLY = {"docker_build_monailabel.yml"}
 
 
 class ReleaseTagContract:
@@ -68,7 +92,10 @@ class ReleaseTagContract:
             with self.subTest(workflow=wf.name):
                 # Plain asserts with a short message: an assertRegex/assertIn failure would dump
                 # the whole workflow file, burying the one line that matters.
-                assert TAG_TRIGGER.search(text), f"{wf.name}: no `push.tags: ['v*.*.*']` trigger"
+                if wf.name in RELEASE_DISPATCH_ONLY:
+                    assert not TAG_TRIGGER.search(text), f"{wf.name}: builds on a hand-pushed tag"
+                else:
+                    assert TAG_TRIGGER.search(text), f"{wf.name}: no `push.tags: ['v*.*.*']` trigger"
                 assert "refs/tags/v" in text, f"{wf.name}: the tag step never branches on refs/tags/v*"
 
     def test_release_tag_never_moves_prod_or_stag(self) -> None:

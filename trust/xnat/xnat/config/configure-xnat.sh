@@ -47,7 +47,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/xnat-lib.sh"
 # C-STORE association addressed to the AE title it has registered, so a receiver configured under a
 # different title rejects it.
 XNAT_URL="${XNAT_URL:-http://xnat-web:8080}" # internal to the container network
-XNAT_AETITLE="${XNAT_AETITLE-XNAT}"
+XNAT_AETITLE="${XNAT_AETITLE-FLIP_XNAT}"
 PACS_HOST="${PACS_HOST-orthanc}"            # service name in compose / k8s, or a real PACS host
 PACS_AETITLE="${PACS_AETITLE-ORTHANC}"
 PACS_QR_PORT="${PACS_QR_PORT-4242}"
@@ -56,6 +56,13 @@ PACS_LABEL="${PACS_LABEL-Test PACS instance}"
 # every PACS we have integrated with support it, but it is a genuine per-PACS capability: a PACS
 # that does not support it must have this off or it rejects the association (FLIP#993).
 PACS_SUPPORTS_EXTENDED_NEGOTIATIONS="${PACS_SUPPORTS_EXTENDED_NEGOTIATIONS-true}"
+# Who may C-STORE into the receiver (FLIP#1143): comma-separated entries in XNAT's whitelist formats,
+# an AE title, an IP or CIDR, or AE@IP. DICOM has no authentication and the sender chooses its own
+# AE title, so AE@IP (the PACS's sending AE title at its sending address) is the entry that actually
+# restricts. Empty, the default, leaves the whitelist off: a wrong list rejects the PACS's own C-STORE
+# leg, and retrievals then time out with nothing logged on the PACS side. A PACS often stores from a
+# different AE title, or host, than the one that answers queries.
+PACS_STORE_SENDERS="${PACS_STORE_SENDERS-}"
 
 # DQR retry behaviour and the PACS availability schedule — the throttle for a production PACS, which
 # may refuse further associations after a certain volume (FLIP#993). Defaults are today's values.
@@ -84,7 +91,7 @@ esac
 
 # The availability schedule is validated before XNAT is touched: the converge at the end removes
 # intervals before it writes, so a value DQR refused part-way would leave days with no window. The
-# accepted forms are DQR 3.0.0's: DayOfWeek names in capitals, HH:MM / H:MM / 24:00, and threads and
+# accepted forms are DQR 3.1.0's: DayOfWeek names in capitals, HH:MM / H:MM / 24:00, and threads and
 # utilisation of at least 1 (DQR stores 0 for both if either is 0, and 0% never runs). Commas and
 # spaces both separate days.
 read -r -a avail_day_list <<< "${PACS_AVAILABILITY_DAYS//,/ }"
@@ -321,9 +328,16 @@ fi
 # https://wiki.xnat.org/container-service/container-service-administration#ContainerServiceAdministration-EnablingaContainerManager
 echo " "
 echo "Assigning role 'ContainerManager' to admin account..."
-xnat_curl -X PUT "$XNAT_URL/xapi/users/${XNAT_ADMIN_USER}/roles/ContainerManager" \
+# On a fresh install XNAT 1.10.2.1 can add the role and still answer 500 (a duplicate-key error
+# within the same request, FLIP#1954), so a failed grant is judged by the roles admin holds after it.
+if ! xnat_curl -X PUT "$XNAT_URL/xapi/users/${XNAT_ADMIN_USER}/roles/ContainerManager" \
   -u "${XNAT_ADMIN_USER}:${XNAT_ADMIN_PASSWORD}" \
-  -H "accept: application/json"
+  -H "accept: application/json"; then
+  xnat_curl "$XNAT_URL/xapi/users/${XNAT_ADMIN_USER}/roles" -u "${XNAT_ADMIN_USER}:${XNAT_ADMIN_PASSWORD}" \
+    | jq -e 'index("ContainerManager")' >/dev/null \
+    || { echo "ERROR: admin does not hold the ContainerManager role" >&2; exit 1; }
+  echo "admin holds ContainerManager despite the error above; continuing."
+fi
 
 # Assign roles to service account (including 'ContainerManager' role)
 echo " "
@@ -454,7 +468,8 @@ fi
 # study to the project DQR requested it for, and it is also what marks the receiver as FLIP-owned. The
 # body never carries an id: the PUT merges every property of the body into the stored receiver, an id
 # included.
-scp_payload=$(jq -n --arg ae "${XNAT_AETITLE}" --argjson port "${XNAT_PORT}" '{
+scp_payload=$(jq -n --arg ae "${XNAT_AETITLE}" --argjson port "${XNAT_PORT}" --arg senders "${PACS_STORE_SENDERS}" '
+  ($senders | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | unique) as $whitelist | {
     aeTitle: $ae,
     port: $port,
     enabled: true,
@@ -462,7 +477,8 @@ scp_payload=$(jq -n --arg ae "${XNAT_AETITLE}" --argjson port "${XNAT_PORT}" '{
     directArchive: true,
     identifier: "dqrObjectIdentifier",
     anonymizationEnabled: true,
-    whitelistEnabled: false,
+    whitelistEnabled: ($whitelist | length > 0),
+    whitelist: $whitelist,
     routingExpressionsEnabled: false,
     projectRoutingExpression: "",
     subjectRoutingExpression: "",
@@ -470,10 +486,12 @@ scp_payload=$(jq -n --arg ae "${XNAT_AETITLE}" --argjson port "${XNAT_PORT}" '{
   }')
 
 # Drift is any field of the payload that differs. A routing expression XNAT returns as null is the
-# empty one the kit sends, or a receiver made another way would drift on every run.
+# empty one the kit sends, or a receiver made another way would drift on every run. XNAT keeps the
+# whitelist as a set, so its order is not the kit's: both sides are compared sorted (scp_norm).
 # shellcheck disable=SC2016 # jq's variables, not the shell's
 scp_jq_defs="$XNAT_JQ_DRIFT"'
 def owned: .identifier == "dqrObjectIdentifier" or .aeTitle == "XNAT";
+def scp_norm: .whitelist |= ((. // []) | unique);
 '
 
 scp_keep=$(printf '%s' "$response" | jq -c --arg ae "${XNAT_AETITLE}" --argjson port "${XNAT_PORT}" \
@@ -507,7 +525,7 @@ if [[ -z "$scp_keep_id" ]]; then
     scp_written=true
 else
     scp_drift=$(jq -cn --argjson entry "$scp_keep" --argjson desired "$scp_payload" \
-      "$scp_jq_defs"'drift($entry; $desired)')
+      "$scp_jq_defs"'drift($entry | scp_norm; $desired)')
     if [[ "$scp_drift" == "[]" ]]; then
         echo "SCP receiver '${XNAT_AETITLE}:${XNAT_PORT}' (id ${scp_keep_id}) already matches the kit" \
              "— leaving as-is."
@@ -533,13 +551,18 @@ if [[ "$scp_written" == true ]]; then
           map(select(owned)) as $ours
           | if ($ours | length) != 1 then "\($ours | length) receivers this script owns are left, not one"
             elif $keep != null and $ours[0].id != $keep then "its id changed from \($keep) to \($ours[0].id)"
-            else drift($ours[0]; $desired) | select(length > 0) | "it still differs on \(join(", "))"
+            else drift($ours[0] | scp_norm; $desired) | select(length > 0) | "it still differs on \(join(", "))"
             end')
     if [[ -n "$scp_problem" ]]; then
         echo "ERROR: the DICOM SCP receiver did not converge on '${XNAT_AETITLE}:${XNAT_PORT}': ${scp_problem}" >&2
         exit 1
     fi
     echo "SCP receiver '${XNAT_AETITLE}:${XNAT_PORT}' is configured."
+fi
+if [[ "$(printf '%s' "$scp_payload" | jq '.whitelistEnabled')" == true ]]; then
+    echo "SCP receiver accepts C-STORE only from: $(printf '%s' "$scp_payload" | jq -r '.whitelist | join(", ")')."
+else
+    echo "SCP receiver accepts C-STORE from any sender that reaches port ${XNAT_PORT} (PACS_STORE_SENDERS unset)."
 fi
 
 # Configure OHIF viewer
@@ -616,11 +639,8 @@ if [[ -n "$foreign_pacs" ]]; then
     echo "       PACS_HOST are still the mocked-Orthanc defaults. Refusing to delete a registration" >&2
     echo "       this deployment may not own. Set PACS_AETITLE/PACS_HOST to the trust's PACS, or" >&2
     echo "       remove the unwanted registration in XNAT's admin UI. Found:" >&2
-    printf '%s\n' "$foreign_pacs" | while read -r entry; do
-      [[ -n "$entry" ]] || continue
-      printf '         %s\n' "$(printf '%s' "$entry" | base64 -d \
-        | jq -r '"\(.aeTitle) at \(.host):\(.queryRetrievePort) (id \(.id))"')" >&2
-    done
+    printf '%s' "$existing_pacs" | jq -r --arg ae "${PACS_AETITLE}" \
+      '.[] | select(.aeTitle != $ae) | "         \(.aeTitle) at \(.host):\(.queryRetrievePort) (id \(.id))"' >&2
     exit 1
   fi
   while read -r entry; do
@@ -678,7 +698,7 @@ PACS_ID=$(xnat_curl -u "${XNAT_ADMIN_USER}:${XNAT_ADMIN_PASSWORD}" "$XNAT_URL/xa
 # it: one window per listed day. Removals come first (days no longer listed, extra intervals on a
 # listed day), then in-place updates of drifted intervals, then creations, so a run that fails
 # part-way leaves less retrieval scheduled, never more. A day that matches is not written, and the
-# schedule is read back whenever something was. DQR 3.0.0 behaviour this relies on (DqrPacsApi):
+# schedule is read back whenever something was. DQR 3.1.0 behaviour this relies on (DqrPacsApi):
 #   - PUT {pacsId}/availability/{id} answers 304 when nothing it copies has changed;
 #   - PUT takes the day and pacsId from the body, so both are sent (without pacsId the interval would
 #     move to PACS 0);

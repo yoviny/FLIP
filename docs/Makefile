@@ -10,12 +10,8 @@
 # limitations under the License.
 #
 
-# Makefile for Sphinx documentation and automated API doc generation
-# Due to multiple Makefiles in this project, the second command should be run from the docs/ directory
-
-# Usage:
-#   make clean
-#   make docs
+# Sphinx HTML build, clean, and tests for the docs scripts. Run from docs/ or as `make -C docs <target>`.
+# Usage: make docs | make clean | make test
 
 SPHINXBUILD   = sphinx-build
 SOURCEDIR     = source
@@ -29,7 +25,7 @@ docs:
 clean:
 	# Remove the build directory and its contents
 	rm -rf $(BUILDDIR)/*
-	# Remove what the conf.py build hooks generate: the AWS diagrams and the fetched docs GIFs (FLIP#1236)
+	# Remove what the conf.py build hooks generate: the architecture diagrams and the fetched docs GIFs (FLIP#1236)
 	rm -rf $(SOURCEDIR)/assets/generated
 	# Remove the API documentation directory except the index.rst file
 	cd $(SOURCEDIR)/autoapi && find . -mindepth 1 -type d -exec rm -rf {} +

@@ -40,14 +40,18 @@ the root `Makefile`). Your work is the judgement around them: scope, the notes' 
 1. **State.** Fetch; note `develop`/`main` heads and the latest `v*.*.*` and `flip-utils-v*.*.*` tags. Work in a new
    worktree off `origin/develop` (branch `release-v<X.Y.Z>`); leave the main checkout's untracked files alone.
    `develop` CI must be green and every intended PR merged.
-2. **`make release-prepare TAG=v<X.Y.Z>`** (`DRY_RUN=1` first). It refuses while a merged PR is unlabelled — label
+2. **`make release-prepare TAG=v<X.Y.Z>`** (`DRY_RUN=1` first). A release from `develop` is always the next
+   **minor** (`v0.16.2` → `v0.17.0`); a patch comes only from a hotfix branch (CONTRIBUTING § Versioning), or staging
+   trusts on `v0.17.0-dev.N` candidates would never move to it. It refuses while a merged PR is unlabelled — label
    it from `.github/release.yml`'s categories and rerun. It prints the open Dependabot alerts: fix every actionable one
    **together, in one** `v<X.Y.Z> dependency fixes` PR (never one PR per package, and never in the bump PR), merged
    before the gates run so they test it. A fix still inside the 72 h install cooldown is not installable: add it to
    that PR once the cooldown expires, or ship without it and name it in the report. It bumps the versions, runs
    `make lock` and empties *Release checks*.
 3. **Notes and the draft PR.** Curate `.github/RELEASE_NOTES_TEMPLATE.md`, especially *Site upgrade* (required or
-   not, hub/site order or one Deployment-Mode window, refreshed kit or not), from the merged PRs. Commit (signed
+   not, hub/site order or one Deployment-Mode window, refreshed kit or not), from the merged PRs. When the release
+   moves `trust/.data_version`, *Site upgrade* also gives sample-data sites the re-seed command: nothing re-seeds a
+   trust that holds data (FLIP#2111), and `release-main-check` lists the same step after the merge. Commit (signed
    off), push, and open the draft `Release v<X.Y.Z>` → `develop` with the `release` label, which keeps release
    plumbing out of the generated notes. The gates run at its head; if the head moves,
    rerun the gates it affects.
@@ -95,8 +99,16 @@ The merge triggers two prod Terraform applies: the push apply at `sha-`, then th
 `v<X.Y.Z>` once the fourteen image builds are green. Both can hold on the FL gate. Only the user may attest
 `fl_quiesced`. Nothing may merge to `main` until the release apply has run.
 
-Then check that the Release page, GHCR `:v<X.Y.Z>` (all fourteen) and PyPI (if bumped) are correct, and that prod
-`/api/health` reports `v<X.Y.Z>`. flip-ui is **not** deployed by the merge (#1186 is open):
-`make -C deploy/providers/AWS deploy-ui HUB=<hub>` from a checkout at the tag. A fresh worktree has no Terraform
-state, so run `make -C deploy/providers/AWS init HUB=<hub>` there first. Sites upgrade themselves: point
-operators to *Site upgrade* and `docs/source/sys-admin/admin-upgrading-sites.rst`.
+Then check that the Release page, GHCR `:v<X.Y.Z>` (every image the fourteen builds publish) and PyPI (if bumped)
+are correct, and that prod `/api/health` reports `v<X.Y.Z>`. The release apply publishes flip-ui itself (#1186):
+check that its *Publish flip-ui (prod)* jobs passed. The same run publishes the public demo to its own host (#2012),
+and staging has served the same demo since its `develop` merge: open the live demo host (`DEMO_SITE_URL`) and see
+that it loads.
+Sites upgrade themselves: point operators to *Site upgrade* and `docs/source/sys-admin/admin-upgrading-sites.rst`.
+
+Last, write the team announcement for the core team's `#aic-flip` Slack channel, from the published notes: a
+`:flip-logo-gif-alpha-med: FLIP v<X.Y.Z> is out` line, one short bullet per *Highlights* item (its bold title, then
+its PRs in brackets, each number linked to the PR, as in `**Trusts on Azure** [#1406, #1420]: …`, then the gist in
+plain words), and the full list behind the Release page link
+(`https://github.com/londonaicentre/FLIP/releases/tag/v<X.Y.Z>`). With a Slack connection, save it as a draft in that
+channel; otherwise put it in the report. Never send it: the user does.

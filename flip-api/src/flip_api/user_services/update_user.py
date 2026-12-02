@@ -22,7 +22,7 @@ from flip_api.auth.identity import IdentityProvider, get_identity_provider
 from flip_api.db.database import get_session
 from flip_api.db.models.user_models import PermissionRef, UserProfile, UsersAudit
 from flip_api.domain.interfaces.project import IUpdateXnatProfile
-from flip_api.domain.schemas.users import Disabled, UpdateUser, UpdateUserResponse
+from flip_api.domain.schemas.users import UpdateUser, UpdateUserResponse
 from flip_api.project_services.services.image_service import update_xnat_user_profile
 from flip_api.utils.logger import logger
 
@@ -63,8 +63,9 @@ def update_user_endpoint(
         UpdateUserResponse: The updated user fields
 
     Raises:
-        HTTPException: If the user does not have permission to update a user, if the user is not found, or if there is
-        an error updating the user in Cognito or the database.
+        HTTPException: If the user does not have permission to update a user, if the user is not found, if the
+        caller tries to enable or disable their own account (409), or if there is an error updating the user in
+        Cognito or the database.
     """
     try:
         # Check if user has permission to manage users
@@ -74,16 +75,22 @@ def update_user_endpoint(
                 status_code=status.HTTP_403_FORBIDDEN, detail=f"User with ID: {token_id} was unable to manage users"
             )
 
+        # A disabled admin's token can still pass in another process for up to a minute and must
+        # not undo the disable; nor may an admin lock themselves out.
+        if user_update.disabled is not None and user_id == token_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="You cannot enable or disable your own account; ask another admin to do it.",
+            )
+
         # Look up the username (email). `get_username` raises 404 if the
         # sub is gone — propagate it directly via the outer HTTPException
         # re-raise.
         username = idp.get_username(user_id)
 
-        disabled_response = None
         if user_update.disabled is not None:
             # Update the user in the identity provider
             idp.set_enabled(username, not user_update.disabled)
-            disabled_response = Disabled(disabled=user_update.disabled)
 
             # Update XNAT user profile. If this fails after the Cognito mutation
             # has already landed, surface the partial state explicitly so the
@@ -166,7 +173,7 @@ def update_user_endpoint(
             ) from audit_err
 
         response = UpdateUserResponse(
-            disabled=disabled_response.disabled if disabled_response is not None else None,
+            disabled=user_update.disabled,
             name=user_update.name,
             organisation=user_update.organisation,
         )

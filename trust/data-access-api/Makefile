@@ -15,7 +15,7 @@
 KIT_ENV_FILE=../.env.GSTT.development.example
 ifneq ("$(wildcard $(KIT_ENV_FILE))","")
 include $(KIT_ENV_FILE)
-export $(shell sed 's/=.*//' $(KIT_ENV_FILE))
+export $(shell sed -n 's/^[[:space:]]*\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' $(KIT_ENV_FILE))
 endif
 
 service_name = data-access-api
@@ -24,7 +24,7 @@ lint_command = uv run ruff check . --fix
 # (omop-db + data-access-api) — they don't run as part of the default unit suite.
 test_coverage_html_command = uv run pytest --ignore=./tests/integration --tb=short --disable-warnings --cov=data_access_api/ --cov-report=html:htmlcov-unit --cov-report=term-missing --cov-report=xml:coverage-unit.xml
 test_coverage_html_command_integration = uv run pytest ./tests/integration --tb=short --disable-warnings --cov=data_access_api/ --cov-report=html:htmlcov-integration --cov-report=term-missing --cov-report=xml:coverage-integration.xml
-docker_command = docker compose --project-directory .. -f ../deploy/compose_trust.development.yml
+docker_command = docker compose --project-directory .. -f ../deploy/compose/compose_trust.development.yml
 run_clean = run --rm --remove-orphans
 mypy_command = uv run mypy . --ignore-missing-imports
 
